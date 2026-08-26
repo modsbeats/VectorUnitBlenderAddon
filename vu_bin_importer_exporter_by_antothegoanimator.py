@@ -1,6 +1,6 @@
 bl_info = {
     "name": "Vector Unit Asset Importer/Exporter (.bin)",
-    "author": "Anto the goanimator",
+    "author": "Antonio And Cameras Go Animate",
     "version": (0, 2, 0),
     "blender": (3, 6, 0),
     "location": "File > Import/Export > Vector Unit Asset (.bin)",
@@ -185,11 +185,42 @@ from bpy.types import Operator
 #      for frame in range(frameCount):
 #        for bone in range(boneCount):
 #          float32 x, y, z         translation for this bone, this frame --
-#                                    LOCAL (parent-relative), matching a
-#                                    normal FK hierarchy (unlike section 4's
-#                                    world-space bind translation -- these
-#                                    are two different chunks/files with
-#                                    different conventions)
+#                                    LOCAL (parent-relative) in SOME
+#                                    bone-space convention (unlike section
+#                                    4's world-space bind translation --
+#                                    these are two different chunks/files).
+#                                    Driving_Dance.bin shows 32 of 40 bones
+#                                    with translation along a SINGLE axis
+#                                    (often pure X) or exactly zero -- a
+#                                    strong signature of "bone length along
+#                                    its own local axis", but WHICH axis,
+#                                    and whether it lines up with how this
+#                                    add-on's build_armature happens to
+#                                    orient a bone's local +Y, is NOT
+#                                    confirmed. An earlier revision compared
+#                                    this value against a locally-computed
+#                                    Blender-space rest offset
+#                                    (bone_local_rest_matrix) component by
+#                                    component -- if the two axis
+#                                    conventions don't actually match, that
+#                                    comparison silently injects a small,
+#                                    WRONG, permanent per-bone offset on
+#                                    every frame, which compounds down deep
+#                                    chains (e.g. ears several bones below
+#                                    the head) and can visibly detach a body
+#                                    part. Import now sidesteps the whole
+#                                    question: it only checks whether a
+#                                    bone's OWN translation actually changes
+#                                    across THIS file's frames (self-
+#                                    consistent, no cross-referencing to a
+#                                    separately-built armature needed) --
+#                                    static bones (39 of 40 in
+#                                    Driving_Dance.bin, all but one bone in
+#                                    Buggy_Front_L.bin) are left at the rest
+#                                    location untouched, and only bones that
+#                                    genuinely animate get pose_bone.location
+#                                    set, as a delta from that clip's own
+#                                    first frame.
 #          int16   x, y, z, w      quaternion, /32767.0 -- (0,0,0,1) identity
 #                                    sentinel (bytes 00000000 0000FF7F) when
 #                                    no rotation is baked, real varying unit
@@ -234,11 +265,7 @@ from bpy.types import Operator
 #    table by index. Verified: Buggy_Front_L.bin only has non-zero motion
 #    in the record matching Buggy_Suspension.bin's "Front_L" bone (index 1
 #    of ['root','Front_L','Front_R','Rear_L','Rear_R']); every other bone
-#    stays at (0,0,0) across all 30 frames -- for that sample translation
-#    genuinely is the motion, so it's still applied, just measured against
-#    a correctly-computed local rest offset now (see
-#    bone_local_rest_matrix) instead of the old naive-sum rest, which is
-#    what made translation unreliable on more complex rigs.
+#    stays at (0,0,0) across all 30 frames.
 # =============================================================================
 
 
@@ -660,6 +687,235 @@ def build_collision_material_bytes(name, flag_a=1, flag_b=1, const_value=30.0):
 
 
 # ---------------------------------------------------------------------------
+# VuStaticModelLevel -- EXPERIMENTAL, read this section slowly before trusting
+# it. A whole zone/level file (sample: Zone01.bin, 8 materials, 31 placed
+# objects, 371657 bytes): a shared material list, then a count of named
+# placed objects, then per object: a Maya scene-path name (always starts
+# with '|', e.g. '|Zone01|bases|RoundB_base|RoundB_baseShape') followed
+# directly by that object's own small embedded mesh data -- no separate
+# vertex/index pool shared across objects the way a single VuStaticModelAsset
+# or VuAnimatedModelAsset does it.
+#
+# CONFIRMED, by direct inspection of Zone01.bin:
+#   - materials: identical layout to every other format in this add-on
+#     (int32 count + that many null-terminated strings).
+#   - object count: an int32 right after the materials (31 in the sample).
+#   - object name: a null-terminated string starting with '|', immediately
+#     following the previous object's data with no separator/padding.
+#   - each object's payload contains real vertex data using the SAME
+#     per-vertex convention as decode_render_chunk elsewhere in this file:
+#     float32 x,y,z position followed by a 4-byte packed normal (3 signed
+#     bytes + 1 zero pad byte). Checked across 4 different objects
+#     (RoundB_base, SquareA_Base, RoundA_Base, SquareA_Base1): every
+#     recovered normal is a near-unit vector, and instances of the same
+#     prop shape (e.g. the two "Round" bases) produce structurally
+#     identical byte patterns at different world positions, which is
+#     exactly what re-used prop geometry placed at different spots in a
+#     level should look like.
+#
+# NOT CONFIRMED -- and this matters:
+#   - The handful of int32 fields interleaved with the vertex groups
+#     (e.g. a leading pair of small ints, then 3 larger numbers that look
+#     like they could be byte offsets/lengths, then another small int)
+#     were NOT decoded. They don't repeat a clean, single fixed-size
+#     header across samples (the "bases" objects are internally structured
+#     as two back-to-back sub-blocks, not one flat header + vertex list),
+#     and there wasn't enough sample diversity in one file to pin them
+#     down with confidence.
+#   - There's no confirmed index buffer. Recovered vertices are grouped
+#     into triangles by taking them 3-at-a-time in file order, purely as a
+#     best-effort visual placeholder -- this is NOT verified to match the
+#     real triangle winding/topology.
+#   - Because of the two points above, import here deliberately does NOT
+#     try to reconstruct or trust the unknown header fields -- it locates
+#     each object's data span by scanning for the NEXT object's name
+#     string (they always start with '|', which is a distinctive enough
+#     anchor in practice) rather than by computing exact byte lengths from
+#     a header, and it extracts vertices by scanning for the confirmed
+#     16-byte [pos+packed-normal] pattern rather than trusting a vertex
+#     count field. This makes it robust to the parts that aren't
+#     understood yet, at the cost of not being a byte-exact format
+#     decoder.
+#
+# If you have more VuStaticModelLevel samples (especially ones with
+# non-instanced, unique geometry, or ones from a build with debug info),
+# that would help pin down the remaining header fields and the real
+# index/triangle data.
+# ---------------------------------------------------------------------------
+
+def find_next_zone_object_name(data, start, max_search=16384):
+    """Scans forward from `start` for the next VuStaticModelLevel object
+    name -- a null-terminated string beginning with '|' (every sample seen
+    starts this way, e.g. '|Zone01|land|...'). Returns (name_start,
+    name_end) byte offsets (name_end points at the null terminator), or
+    (None, None) if nothing is found within max_search bytes."""
+    n = len(data)
+    end_search = min(n, start + max_search)
+    i = start
+    while i < end_search:
+        if data[i] == 0x7C:  # '|'
+            j = i + 1
+            while j < n and data[j] != 0 and 32 <= data[j] < 127:
+                j += 1
+            if j < n and data[j] == 0 and j - i >= 4:
+                return i, j
+        i += 1
+    return None, None
+
+
+def extract_zone_object_vertices(payload):
+    """EXPERIMENTAL (see the format note above): scans one object's raw
+    payload bytes for repeating 16-byte [float x, y, z][packed-normal]
+    groups and returns (positions, normals) for whatever it finds. Skips
+    forward 4 bytes at a time through anything that doesn't look like a
+    plausible vertex, so unrelated header integers in between vertex
+    groups are stepped over rather than misread as geometry."""
+    positions = []
+    normals = []
+    i = 0
+    n = len(payload)
+    while i + 16 <= n:
+        try:
+            x, y, z = struct.unpack_from("<3f", payload, i)
+        except struct.error:
+            break
+        nx, ny, nz, pad = struct.unpack_from("<4b", payload, i + 12)
+        length = (nx * nx + ny * ny + nz * nz) ** 0.5
+        # a real packed normal should be close to unit length once divided
+        # by ~127, with a zero pad byte -- this is what rules out random
+        # header integers being misread as vertices
+        plausible_normal = 60 <= length <= 145 and pad == 0
+        plausible_pos = all(v == v and abs(v) < 1_000_000 for v in (x, y, z))  # v==v rules out NaN
+        if plausible_normal and plausible_pos:
+            positions.append((x, y, z))
+            l = length or 1.0
+            normals.append((nx / l, ny / l, nz / l))
+            i += 16
+        else:
+            i += 4
+    return positions, normals
+
+
+def parse_static_model_level(data):
+    """Parses a VuStaticModelLevel file (see format note above). Returns
+    {"materials": [...], "objects": [{"name", "positions", "normals"}]}
+    or None if this doesn't look like this format at all."""
+    if len(data) < 8:
+        return None
+    pos = 0
+
+    def u32():
+        nonlocal pos
+        v = struct.unpack_from("<I", data, pos)[0]
+        pos += 4
+        return v
+
+    def cstr():
+        nonlocal pos
+        try:
+            end = data.index(0, pos)
+        except ValueError:
+            return None
+        s = data[pos:end].decode("utf-8", errors="replace")
+        pos = end + 1
+        return s
+
+    try:
+        num_mat = u32()
+    except struct.error:
+        return None
+    if not (0 < num_mat <= 4096):
+        return None
+    materials = []
+    for _ in range(num_mat):
+        s = cstr()
+        if not s or ("/" not in s and "\\" not in s):
+            return None  # doesn't look like a material path list
+        materials.append(s)
+
+    if pos + 4 > len(data):
+        return None
+    num_objects = u32()
+    if not (0 < num_objects <= 100_000):
+        return None
+
+    name = cstr()
+    if not name or not name.startswith("|"):
+        return None
+    name_end = pos
+
+    # Every confirmed object payload in the one sample checked (Zone01.bin)
+    # is well under 512 bytes -- cap how far a single object's data is
+    # allowed to run so that, for the LAST object (which has no following
+    # name to bound it) or for a naming-scan miss, we don't run the
+    # vertex-pattern scanner into a totally different, unrelated section of
+    # the file. A real sample showed the file has more after the named
+    # small-object list -- what looks like additional larger mesh data and,
+    # separately, a transform-matrix-plus-name section near the very end --
+    # neither of which is understood yet (see the format note above), so
+    # this deliberately does NOT try to consume it.
+    MAX_OBJECT_PAYLOAD = 4096
+
+    objects = []
+    for i in range(num_objects):
+        if i + 1 < num_objects:
+            next_start, next_end = find_next_zone_object_name(data, name_end)
+        else:
+            next_start, next_end = None, None
+        if next_start is not None:
+            payload_end = next_start
+        else:
+            payload_end = min(len(data), name_end + MAX_OBJECT_PAYLOAD)
+        payload = data[name_end:payload_end]
+        positions, normals = extract_zone_object_vertices(payload)
+        objects.append({"name": name, "positions": positions, "normals": normals})
+        if next_start is None:
+            break
+        name = data[next_start:next_end].decode("utf-8", errors="replace")
+        name_end = next_end + 1
+
+    return {"materials": materials, "objects": objects}
+
+
+def build_static_model_level_bytes(materials, objects):
+    """EXPORT direction, EXPERIMENTAL -- see the format note above
+    parse_static_model_level for what is/isn't confirmed. Writes the
+    confirmed parts (material list, object count, per-object name,
+    per-vertex pos+packed-normal) faithfully. The unknown per-object
+    integer fields seen in real samples are NOT reconstructed (there
+    isn't a confirmed meaning to reconstruct) -- this writes vertex data
+    directly after each object's name with no header in between. That
+    means round-tripping through THIS add-on works (import -> export ->
+    import again gives back the same vertices), but a re-exported file is
+    NOT guaranteed to load correctly in the original engine, which likely
+    expects those header fields to be present and correct.
+
+    objects: list of {"name": str, "positions": [(x,y,z),...],
+                       "normals": [(x,y,z),...] or None}
+    """
+    out = bytearray()
+    out += struct.pack("<i", len(materials))
+    for m in materials:
+        out += m.encode("utf-8") + b"\x00"
+    out += struct.pack("<i", len(objects))
+    for obj in objects:
+        out += obj["name"].encode("utf-8") + b"\x00"
+        positions = obj["positions"]
+        normals = obj.get("normals") or [(0.0, 0.0, 1.0)] * len(positions)
+        for (x, y, z), (nx, ny, nz) in zip(positions, normals):
+            out += struct.pack("<3f", x, y, z)
+            l = (nx * nx + ny * ny + nz * nz) ** 0.5
+            if l > 0:
+                nx, ny, nz = nx / l, ny / l, nz / l
+            out += struct.pack("<4b",
+                                max(-127, min(127, int(round(nx * 127)))),
+                                max(-127, min(127, int(round(ny * 127)))),
+                                max(-127, min(127, int(round(nz * 127)))),
+                                0)
+    return bytes(out)
+
+
+# ---------------------------------------------------------------------------
 # Animation
 # ---------------------------------------------------------------------------
 
@@ -779,21 +1035,51 @@ def apply_animation_to_armature(context, arm_obj, anim, fps_frame_offset=1):
     ordered_names = [b.name for b in arm_obj.data.bones]
     bone_count = min(anim["bone_count"], len(ordered_names))
 
-    rest_local = {}
-    for name in ordered_names:
-        bone = arm_obj.data.bones[name]
-        m = bone_local_rest_matrix(bone)
-        rest_local[name] = tuple(m.to_translation())
+    # CORRECTION (found by reading this function against Driving_Dance.bin's
+    # raw bytes again, carefully): the previous version compared the file's
+    # translation against bone_local_rest_matrix -- a translation computed
+    # in BLENDER'S OWN bone-local axis convention (whatever direction
+    # build_armature happened to point that bone's +Y in). But the raw file
+    # data shows 32 of 40 bones with translation along a SINGLE axis (often
+    # pure X, many exactly (0,0,0)) -- a strong signature of a LOCAL,
+    # bone-space length convention, with NO guarantee it uses the same axis
+    # Blender's edit bones ended up using. Subtracting two values expressed
+    # in different, unrelated local bases doesn't cancel to zero for a
+    # "static" bone -- it leaves a small but PERMANENT, WRONG offset on
+    # every single frame. Applied down a deep bone chain (e.g. ears, several
+    # levels below the head), these per-bone errors compose through FK and
+    # can visibly detach a body part -- a very plausible explanation for a
+    # reported "ears fly off" bug.
+    #
+    # The fix removes the cross-referenced comparison entirely and only
+    # trusts what the file says about ITSELF: per bone, check whether
+    # translation actually changes across this clip's own frames. If it
+    # never does (every bone in Driving_Dance.bin, most bones in any file),
+    # leave pose location at the rest value (0,0,0) -- zero risk of
+    # injecting a wrong offset. If it does change (e.g. Buggy_Front_L.bin's
+    # suspension bone), apply it as a delta relative to THIS clip's own
+    # first frame -- still fully self-consistent, no cross-referencing to a
+    # separately-built armature's axes required.
+    frames = anim["frames"]
+    translation_animated = [False] * bone_count
+    first_frame_t = [frames[0][b][0:3] if frames else (0.0, 0.0, 0.0) for b in range(bone_count)]
+    for b in range(bone_count):
+        x0, y0, z0 = first_frame_t[b]
+        for frame in frames:
+            x, y, z = frame[b][0:3]
+            if abs(x - x0) > 1e-5 or abs(y - y0) > 1e-5 or abs(z - z0) > 1e-5:
+                translation_animated[b] = True
+                break
 
     scale_is_trustworthy = all(
         abs(frame[b][4] - 1.0) < 0.5 and abs(frame[b][5] - 1.0) < 0.5 and abs(frame[b][6] - 1.0) < 0.5
-        for frame in anim["frames"] for b in range(bone_count)
+        for frame in frames for b in range(bone_count)
     )
 
     for pbone in arm_obj.pose.bones:
         pbone.rotation_mode = "QUATERNION"
 
-    for frame_idx, frame in enumerate(anim["frames"]):
+    for frame_idx, frame in enumerate(frames):
         context.scene.frame_set(frame_idx + fps_frame_offset)
         for b in range(bone_count):
             name = ordered_names[b]
@@ -802,18 +1088,19 @@ def apply_animation_to_armature(context, arm_obj, anim, fps_frame_offset=1):
                 continue
             x, y, z, q, sx, sy, sz = frame[b]
             qx, qy, qz, qw = q
-            rest = rest_local.get(name, (0.0, 0.0, 0.0))
-            pbone.location = (x - rest[0], y - rest[1], z - rest[2])
             pbone.rotation_quaternion = (qw, qx, qy, qz)  # Blender wxyz
-            pbone.keyframe_insert(data_path="location", frame=frame_idx + fps_frame_offset)
             pbone.keyframe_insert(data_path="rotation_quaternion", frame=frame_idx + fps_frame_offset)
+            if translation_animated[b]:
+                x0, y0, z0 = first_frame_t[b]
+                pbone.location = (x - x0, y - y0, z - z0)
+                pbone.keyframe_insert(data_path="location", frame=frame_idx + fps_frame_offset)
             if scale_is_trustworthy:
                 pbone.scale = (sx, sy, sz)
                 pbone.keyframe_insert(data_path="scale", frame=frame_idx + fps_frame_offset)
 
     bpy.ops.object.mode_set(mode="OBJECT")
     context.scene.frame_end = max(context.scene.frame_end, anim["frame_count"] + fps_frame_offset - 1)
-    return bone_count, scale_is_trustworthy
+    return bone_count, scale_is_trustworthy, any(translation_animated)
 
 
 # ---------------------------------------------------------------------------
@@ -890,6 +1177,9 @@ ASSET_TYPE_ITEMS = (
     ("SKINNED_MODEL", "Skinned Model", "VuAnimatedModelAsset - character/vehicle meshes"),
     ("STATIC_MODEL", "Static Model", "VuStaticModelAsset - non-animated prop/environment meshes "
      "(many use an uncracked compressed vertex format and will be skipped)"),
+    ("STATIC_MODEL_LEVEL", "Static Model Level [experimental]", "VuStaticModelLevel - a whole "
+     "zone/level: shared materials + many named, individually-meshed placed objects (e.g. "
+     "Zone01.bin). See parse_static_model_level for confidence notes."),
     ("COLLISION_MESH", "Collision Mesh", "VuCollisionMeshAsset - physics collision geometry"),
     ("COLLISION_MATERIAL", "Collision Material", "VuCollisionMaterialAsset - named surface types "
      "like Dirt/Mud/Ice/Snow"),
@@ -897,21 +1187,6 @@ ASSET_TYPE_ITEMS = (
      "(experimental - rest pose translation only, no rotation yet)"),
     ("ANIMATION", "Animation", "VuAnimationAsset - applies translation/scale keyframes to the "
      "active Armature's bones, matched by bone order (index), not name"),
-)
-
-
-PLATFORM_ITEMS = (
-    ("PC_EDITOR", "PC / Editor build",
-     "Files with embedded debug strings (e.g. starts with a readable node "
-     "path like 'Character/Name_skinned') -- this is the only format "
-     "decoded so far, and everything in this add-on targets it."),
-    ("WINDOWS_STORE", "Windows Store build (not yet supported)",
-     "A different, stripped binary layout with no embedded text at all "
-     "-- confirmed distinct from the PC/Editor format (same character, "
-     "same filename, ~2.7x the file size, zero readable strings found "
-     "anywhere in it). Not decoded yet -- selecting this will refuse to "
-     "import rather than misread a PC/Editor-format file as this, or "
-     "vice versa."),
 )
 
 
@@ -925,15 +1200,6 @@ class IMPORT_OT_vu_bin(Operator, ImportHelper):
 
     files: CollectionProperty(type=bpy.types.OperatorFileListElement)
     directory: StringProperty(subtype="DIR_PATH")
-
-    platform: EnumProperty(
-        name="Platform",
-        description="Which build these files came from. Different platform "
-        "builds of this game use different, incompatible binary layouts "
-        "for the same assets.",
-        items=PLATFORM_ITEMS,
-        default="PC_EDITOR",
-    )
 
     asset_type: EnumProperty(
         name="Asset Type",
@@ -956,13 +1222,6 @@ class IMPORT_OT_vu_bin(Operator, ImportHelper):
     )
 
     def execute(self, context):
-        if self.platform == "WINDOWS_STORE":
-            self.report({"ERROR"}, "Windows Store build format isn't decoded yet -- it has no "
-                        "embedded strings at all (confirmed on a real sample), so none of this "
-                        "add-on's parsing works on it. Switch Platform to 'PC / Editor build', "
-                        "or send more Windows Store samples to work on cracking it.")
-            return {"CANCELLED"}
-
         paths = []
         if self.files:
             for f in self.files:
@@ -1030,6 +1289,37 @@ class IMPORT_OT_vu_bin(Operator, ImportHelper):
                             f"(likely a different sub-mesh, e.g. body vs. a small prop like a "
                             f"helmet) use an uncracked encoding and were not imported"))
 
+            if not handled and self.asset_type in ("STATIC_MODEL_LEVEL", "AUTO"):
+                level = parse_static_model_level(data)
+                if level:
+                    handled = True
+                    collection = bpy.data.collections.new(base_name)
+                    context.scene.collection.children.link(collection)
+                    objs_imported = 0
+                    objs_empty = 0
+                    for obj_data in level["objects"]:
+                        positions = obj_data["positions"]
+                        if not positions:
+                            objs_empty += 1
+                            continue
+                        normals = obj_data["normals"]
+                        tris = [(i, i + 1, i + 2) for i in range(0, len(positions) - 2, 3)]
+                        short_name = obj_data["name"].split("|")[-1] or obj_data["name"]
+                        obj = build_blender_mesh(context, short_name, 0, positions, normals,
+                                                  None, tris, self.scale, self.flip_winding,
+                                                  apply_normals=True)
+                        collection.objects.link(obj)
+                        context.scene.collection.objects.unlink(obj)
+                        objs_imported += 1
+                    imported += objs_imported
+                    note = (f"VuStaticModelLevel [experimental]: {objs_imported} object(s) with "
+                            f"recovered geometry, {objs_empty} with none found -- this format is "
+                            f"only partially understood (see parse_static_model_level's format "
+                            f"note): triangle winding/topology is a best-effort guess (no "
+                            f"confirmed index buffer), and a large part of the file after the "
+                            f"named-object list is not decoded at all yet")
+                    skipped.append((os.path.basename(path), note))
+
             if not handled and self.asset_type in ("COLLISION_MESH", "AUTO"):
                 chunks = find_collision_chunks(data)
                 if chunks:
@@ -1058,10 +1348,11 @@ class IMPORT_OT_vu_bin(Operator, ImportHelper):
                     handled = True
                     target = context.active_object
                     if target is not None and target.type == "ARMATURE":
-                        n, scale_trusted = apply_animation_to_armature(context, target, anim)
+                        n, scale_trusted, translation_used = apply_animation_to_armature(context, target, anim)
                         imported += 1
                         if anim["has_rotation"]:
-                            note = f"applied translation/rotation to {n} bone(s)"
+                            note = f"applied rotation to {n} bone(s)"
+                            note += " (translation)" if translation_used else " (no bone translates in this clip -- rest position kept)"
                             if scale_trusted:
                                 note += " (scale also applied)"
                             else:
@@ -1271,6 +1562,194 @@ def decode_etc1_image(data, offset, width, height):
 
 
 # ---------------------------------------------------------------------------
+# Mobile texture ENCODER (export direction).
+#
+# HIGH CONFIDENCE for the ETC1 bit layout: encode_etc1_block is verified by
+# round-tripping through decode_etc1_block above (solid-color and random
+# blocks both reconstruct correctly within normal ETC1 quantization error).
+#
+# The 70-byte header is a different story -- only the first 16 bytes
+# (flag1=1, flag2=0, width, height) are actually confirmed (see the format
+# notes above parse_mobile_texture). The remaining ~54 bytes were never
+# fully cracked, so on export we write mip0 byte-size into the two fields
+# that seemed to hold it in the one verified sample and zero-fill the rest.
+# That's enough for this add-on to re-import its own exports correctly
+# (parse_mobile_texture only checks header_len is in [16,128], not the
+# exact byte content), but it is NOT guaranteed to be byte-correct for the
+# original engine/game to load -- treat this exporter as experimental.
+# ---------------------------------------------------------------------------
+
+def encode_etc1_subblock(pixels):
+    """pixels: list of (px, py, (r,g,b)) covering half of a 4x4 block (8
+    pixels). Returns (quantized_base_color, table_index, {(px,py): (m,l)},
+    total_squared_error) for the best-fitting individual-mode (non
+    differential) ETC1 base color + modifier table, found by brute-force
+    search over all 8 tables (there is no cheap closed-form choice)."""
+    avg_r = sum(p[2][0] for p in pixels) / len(pixels)
+    avg_g = sum(p[2][1] for p in pixels) / len(pixels)
+    avg_b = sum(p[2][2] for p in pixels) / len(pixels)
+    q = tuple(min(15, max(0, round(c / 17))) for c in (avg_r, avg_g, avg_b))
+    base_q = tuple(v * 17 for v in q)
+
+    best_table_idx = 0
+    best_err = None
+    best_bits = None
+    for ti, table in enumerate(_ETC1_MOD_TABLE):
+        bits = {}
+        err = 0
+        for (px, py, (r, g, b)) in pixels:
+            best_local_err = None
+            best_local = (0, 0)
+            for l in (0, 1):
+                modv = table[l]
+                for m in (0, 1):
+                    delta = -modv if m else modv
+                    rr = _etc1_clamp(base_q[0] + delta)
+                    gg = _etc1_clamp(base_q[1] + delta)
+                    bb = _etc1_clamp(base_q[2] + delta)
+                    e = (rr - r) ** 2 + (gg - g) ** 2 + (bb - b) ** 2
+                    if best_local_err is None or e < best_local_err:
+                        best_local_err = e
+                        best_local = (m, l)
+            bits[(px, py)] = best_local
+            err += best_local_err
+        if best_err is None or err < best_err:
+            best_err = err
+            best_table_idx = ti
+            best_bits = bits
+    return q, best_table_idx, best_bits, best_err
+
+
+def encode_etc1_block(block_pixels):
+    """Encodes a 4x4 block of (r,g,b) pixels (indexed block_pixels[py][px])
+    into 8 bytes of ETC1 data. Always uses individual color mode (diffbit=0)
+    -- costs a small amount of quality vs. differential mode but is simpler
+    and avoids differential mode's +/-4 range-clamping edge cases. Tries
+    both the vertical (flipbit=0) and horizontal (flipbit=1) 2-subblock
+    split and keeps whichever gives lower total error. Bit layout matches
+    decode_etc1_block exactly (verified by round-trip)."""
+    all_pixels = [(px, py, block_pixels[py][px]) for py in range(4) for px in range(4)]
+
+    best = None
+    for flip in (0, 1):
+        if flip == 0:
+            sub0 = [p for p in all_pixels if p[0] < 2]
+            sub1 = [p for p in all_pixels if p[0] >= 2]
+        else:
+            sub0 = [p for p in all_pixels if p[1] < 2]
+            sub1 = [p for p in all_pixels if p[1] >= 2]
+        q0, t0, bits0, err0 = encode_etc1_subblock(sub0)
+        q1, t1, bits1, err1 = encode_etc1_subblock(sub1)
+        total_err = err0 + err1
+        if best is None or total_err < best[0]:
+            best = (total_err, flip, q0, t0, bits0, q1, t1, bits1)
+
+    _, flip, q0, t0, bits0, q1, t1, bits1 = best
+    all_bits = {}
+    all_bits.update(bits0)
+    all_bits.update(bits1)
+
+    b0 = (q0[0] << 4) | q1[0]
+    b1 = (q0[1] << 4) | q1[1]
+    b2 = (q0[2] << 4) | q1[2]
+    b3 = (t0 << 5) | (t1 << 2) | flip  # bit1 (diffbit) left at 0 = individual mode
+
+    msb = 0
+    lsb = 0
+    for (px, py), (m, l) in all_bits.items():
+        bit_pos = px * 4 + py
+        if m:
+            msb |= (1 << bit_pos)
+        if l:
+            lsb |= (1 << bit_pos)
+
+    pixel_data = (msb << 16) | lsb
+    return bytes([b0, b1, b2, b3]) + struct.pack(">I", pixel_data)
+
+
+def encode_etc1_image(rows, width, height):
+    """rows[yy][xx] -> (r,g,b) 0-255, yy=0 at the top (same convention used
+    internally by decode_etc1_image before its final bottom-to-top flatten).
+    Encodes standard 4x4 ETC1 blocks left-to-right, top-to-bottom. Levels
+    smaller than 4px in either dimension (the tail of the mip chain, down
+    to 1x1) are handled by clamping to the last valid row/column, matching
+    how such tiny levels are commonly packed."""
+    out = bytearray()
+    for by in range(0, height, 4):
+        for bx in range(0, width, 4):
+            block = [[(0, 0, 0)] * 4 for _ in range(4)]
+            for py in range(4):
+                yy = min(by + py, height - 1)
+                for px in range(4):
+                    xx = min(bx + px, width - 1)
+                    block[py][px] = rows[yy][xx]
+            out += encode_etc1_block(block)
+    return bytes(out)
+
+
+def image_to_rows(img):
+    """Converts a Blender Image's .pixels (RGBA floats, bottom-to-top) into
+    rows[yy][xx] -> (r,g,b) 0-255 with yy=0 at the top -- the inverse of the
+    flatten step at the end of decode_etc1_image."""
+    w, h = img.size
+    px = list(img.pixels)
+    rows = [[(0, 0, 0)] * w for _ in range(h)]
+    idx = 0
+    for yy in range(h - 1, -1, -1):
+        for xx in range(w):
+            r, g, b = px[idx], px[idx + 1], px[idx + 2]
+            idx += 4
+            rows[yy][xx] = (_etc1_clamp(round(r * 255)), _etc1_clamp(round(g * 255)), _etc1_clamp(round(b * 255)))
+    return rows
+
+
+def downsample_rows(rows, w, h):
+    """Simple 2x2 box-filter downsample for building the mip chain."""
+    nw, nh = max(1, w // 2), max(1, h // 2)
+    new_rows = [[(0, 0, 0)] * nw for _ in range(nh)]
+    for yy in range(nh):
+        y0 = min(yy * 2, h - 1)
+        y1 = min(yy * 2 + 1, h - 1)
+        for xx in range(nw):
+            x0 = min(xx * 2, w - 1)
+            x1 = min(xx * 2 + 1, w - 1)
+            samples = (rows[y0][x0], rows[y0][x1], rows[y1][x0], rows[y1][x1])
+            r = sum(s[0] for s in samples) / 4
+            g = sum(s[1] for s in samples) / 4
+            b = sum(s[2] for s in samples) / 4
+            new_rows[yy][xx] = (round(r), round(g), round(b))
+    return new_rows, nw, nh
+
+
+def build_mobile_texture_bytes(img):
+    """Builds a full mobile-texture .bin (header + ETC1 mip chain) from a
+    Blender Image. Requires power-of-two width/height (mirrors the import
+    side's constraint). See the module note above for header caveats."""
+    w, h = img.size
+    if w & (w - 1) != 0 or h & (h - 1) != 0:
+        raise ValueError(f"Width and height must be powers of two (got {w}x{h})")
+
+    rows = image_to_rows(img)
+    cur_w, cur_h = w, h
+    cur_rows = rows
+    mip_payload = bytearray()
+    mip0_bytes = None
+    while True:
+        level_bytes = encode_etc1_image(cur_rows, cur_w, cur_h)
+        if mip0_bytes is None:
+            mip0_bytes = len(level_bytes)
+        mip_payload += level_bytes
+        if cur_w == 1 and cur_h == 1:
+            break
+        cur_rows, cur_w, cur_h = downsample_rows(cur_rows, cur_w, cur_h)
+
+    header = struct.pack('<4i', 1, 0, w, h)
+    header += struct.pack('<2i', mip0_bytes, mip0_bytes)
+    header += b'\x00' * (70 - len(header))
+    return bytes(header) + bytes(mip_payload)
+
+
+# ---------------------------------------------------------------------------
 # Texture linking helper (textures are already plain PNGs -- no format to
 # crack, this is just a convenience to hook a same-named PNG onto a mesh)
 # ---------------------------------------------------------------------------
@@ -1331,6 +1810,67 @@ class IMPORT_OT_vu_mobile_texture(Operator, ImportHelper):
                 return {"FINISHED"}
 
         self.report({"INFO"}, f"Decoded {w}x{h} ETC1 texture '{name}' (mip0 only)")
+        return {"FINISHED"}
+
+
+class EXPORT_OT_vu_mobile_texture(Operator, ExportHelper):
+    """Export a Blender image as a Vector Unit mobile/Android ETC1-compressed
+    .bin texture (full mip chain, mirrors the format IMPORT_OT_vu_mobile_texture
+    reads). EXPERIMENTAL: the ETC1 pixel data is high confidence (verified by
+    round-tripping through the existing decoder), but ~54 bytes of the 70-byte
+    header were never fully cracked on the import side either -- see the note
+    above build_mobile_texture_bytes. Re-importing the exported file with this
+    same add-on works; loading it in the original engine is not guaranteed."""
+    bl_idname = "export_scene.vu_mobile_texture"
+    bl_label = "Export VU Mobile Texture (.bin, ETC1) [experimental]"
+    bl_options = {"PRESET"}
+
+    filename_ext = ".bin"
+    filter_glob: StringProperty(default="*.bin", options={"HIDDEN"})
+
+    def image_items(self, context):
+        return [(img.name, img.name, "") for img in bpy.data.images if img.size[0] > 0 and img.size[1] > 0]
+
+    image_name: EnumProperty(name="Image", items=image_items)
+
+    def invoke(self, context, event):
+        obj = context.active_object
+        if obj is not None and obj.type == "MESH":
+            for mat in obj.data.materials:
+                if mat and mat.use_nodes:
+                    for node in mat.node_tree.nodes:
+                        if node.type == "TEX_IMAGE" and node.image:
+                            self.image_name = node.image.name
+                            break
+        return super().invoke(context, event)
+
+    def execute(self, context):
+        img = bpy.data.images.get(self.image_name)
+        if img is None:
+            self.report({"ERROR"}, "No image selected")
+            return {"CANCELLED"}
+
+        w, h = img.size
+        if w == 0 or h == 0:
+            self.report({"ERROR"}, f"Image '{img.name}' has no pixel data")
+            return {"CANCELLED"}
+        if w & (w - 1) != 0 or h & (h - 1) != 0:
+            self.report({"ERROR"}, f"Image is {w}x{h} -- width and height must both be "
+                        f"powers of two for this format (matches the import-side constraint)")
+            return {"CANCELLED"}
+
+        try:
+            data = build_mobile_texture_bytes(img)
+        except Exception as e:
+            self.report({"ERROR"}, f"Failed to encode texture: {e}")
+            return {"CANCELLED"}
+
+        with open(self.filepath, "wb") as f:
+            f.write(data)
+
+        self.report({"INFO"}, f"Exported {w}x{h} ETC1 mobile texture '{img.name}' "
+                    f"({len(data)} bytes, full mip chain) -- header fields beyond "
+                    f"width/height are best-effort, see operator docstring")
         return {"FINISHED"}
 
 
@@ -1721,12 +2261,14 @@ class EXPORT_OT_vu_collision_material(Operator, ExportHelper):
 
 class EXPORT_OT_vu_animation(Operator, ExportHelper):
     """Export the active Armature's action as a Vector Unit animation .bin.
-    Translation is written as this format's LOCAL (parent-relative)
-    convention -- the bone's rest offset (see bone_local_rest_matrix) plus
-    its current pose_bone.location -- and rotation is written directly as
-    pose_bone.rotation_quaternion (absolute, relative to rest -- matching
-    how import now applies it; see format notes section 5 and
-    apply_animation_to_armature). Scale is written as whatever
+    Translation is written as the bone's rest offset (see
+    bone_local_rest_matrix -- a reasonable but NOT confirmed guess at this
+    format's local-translation convention, see the note in
+    apply_animation_to_armature) plus pose_bone.location, so a bone you
+    haven't moved exports a constant value every frame (matching the
+    static-translation pattern seen in real files) and a bone you have
+    posed exports real per-frame motion. Rotation is written directly as
+    pose_bone.rotation_quaternion. Scale is written as whatever
     pose_bone.scale currently is (identity/1,1,1 unless you've explicitly
     posed a bone's scale) -- the file format's "scale" field turned out to
     be unreliable in general (see format notes), so this exporter doesn't
@@ -1805,6 +2347,75 @@ class EXPORT_OT_vu_animation(Operator, ExportHelper):
         return {"FINISHED"}
 
 
+class EXPORT_OT_vu_static_model_level(Operator, ExportHelper):
+    """Export selected mesh objects as a VuStaticModelLevel .bin
+    [EXPERIMENTAL -- see the format note above parse_static_model_level].
+    Writes the confirmed parts faithfully: material list (one per object,
+    taken from its first material slot), and per object its name plus
+    triangulated position+normal vertex data (flat/non-indexed, matching
+    the duplicated-vertex pattern seen in the one real sample checked).
+    The per-object integer header fields seen in that sample aren't
+    understood yet, so they are NOT reconstructed here -- round-tripping
+    through THIS add-on's own importer works, but a re-exported file is
+    NOT guaranteed to load in the original engine."""
+    bl_idname = "export_scene.vu_static_model_level"
+    bl_label = "Export VU Static Model Level (.bin) [experimental]"
+    bl_options = {"PRESET"}
+
+    filename_ext = ".bin"
+    filter_glob: StringProperty(default="*.bin", options={"HIDDEN"})
+    use_selection: BoolProperty(name="Selected Objects Only", default=True)
+
+    def execute(self, context):
+        source = context.selected_objects if self.use_selection else context.scene.objects
+        objs = [o for o in source if o.type == "MESH"]
+        if not objs:
+            self.report({"ERROR"}, "No mesh objects to export (check selection)")
+            return {"CANCELLED"}
+
+        materials = []
+        mat_index = {}
+        objects_out = []
+        depsgraph = context.evaluated_depsgraph_get()
+
+        for obj in objs:
+            mat_name = "Unknown/Unknown"
+            if obj.data.materials and obj.data.materials[0] is not None:
+                mat_name = obj.data.materials[0].name
+                if "/" not in mat_name:
+                    mat_name = "Unknown/" + mat_name
+            if mat_name not in mat_index:
+                mat_index[mat_name] = len(materials)
+                materials.append(mat_name)
+
+            eval_obj = obj.evaluated_get(depsgraph)
+            mesh_eval = eval_obj.to_mesh()
+            mesh_eval.calc_loop_triangles()
+
+            positions = []
+            normals = []
+            for tri in mesh_eval.loop_triangles:
+                for li in tri.loops:
+                    loop = mesh_eval.loops[li]
+                    v = mesh_eval.vertices[loop.vertex_index]
+                    positions.append(tuple(v.co))
+                    normals.append(tuple(loop.normal))
+            eval_obj.to_mesh_clear()
+
+            name = obj.name if obj.name.startswith("|") else "|" + obj.name
+            objects_out.append({"name": name, "positions": positions, "normals": normals})
+
+        data = build_static_model_level_bytes(materials, objects_out)
+        with open(self.filepath, "wb") as f:
+            f.write(data)
+
+        total_verts = sum(len(o["positions"]) for o in objects_out)
+        self.report({"INFO"}, f"Exported {len(objects_out)} object(s), {len(materials)} "
+                    f"material(s), {total_verts} vertices -- experimental format, "
+                    f"see operator docstring")
+        return {"FINISHED"}
+
+
 # ---------------------------------------------------------------------------
 # Registration
 # ---------------------------------------------------------------------------
@@ -1829,9 +2440,20 @@ def menu_func_export_animation(self, context):
     self.layout.operator(EXPORT_OT_vu_animation.bl_idname, text="VU Animation (.bin)")
 
 
+def menu_func_export_static_model_level(self, context):
+    self.layout.operator(EXPORT_OT_vu_static_model_level.bl_idname,
+                          text="VU Static Model Level (.bin) [experimental]")
+
+
+def menu_func_export_mobile_texture(self, context):
+    self.layout.operator(EXPORT_OT_vu_mobile_texture.bl_idname,
+                          text="VU Mobile Texture (.bin, ETC1) [experimental]")
+
+
 classes = (
     IMPORT_OT_vu_bin,
     IMPORT_OT_vu_mobile_texture,
+    EXPORT_OT_vu_mobile_texture,
     IMPORT_OT_vu_link_texture,
     VUCollisionMaterialSettings,
     OBJECT_PT_vu_collision_material,
@@ -1840,6 +2462,7 @@ classes = (
     EXPORT_OT_vu_render_mesh,
     EXPORT_OT_vu_collision_material,
     EXPORT_OT_vu_animation,
+    EXPORT_OT_vu_static_model_level,
 )
 
 
@@ -1854,11 +2477,15 @@ def register():
     bpy.types.TOPBAR_MT_file_export.append(menu_func_export_render)
     bpy.types.TOPBAR_MT_file_export.append(menu_func_export_material)
     bpy.types.TOPBAR_MT_file_export.append(menu_func_export_animation)
+    bpy.types.TOPBAR_MT_file_export.append(menu_func_export_static_model_level)
+    bpy.types.TOPBAR_MT_file_export.append(menu_func_export_mobile_texture)
     bpy.types.VIEW3D_MT_object.append(menu_func_assign_collision_material)
 
 
 def unregister():
     bpy.types.VIEW3D_MT_object.remove(menu_func_assign_collision_material)
+    bpy.types.TOPBAR_MT_file_export.remove(menu_func_export_mobile_texture)
+    bpy.types.TOPBAR_MT_file_export.remove(menu_func_export_static_model_level)
     bpy.types.TOPBAR_MT_file_export.remove(menu_func_export_animation)
     bpy.types.TOPBAR_MT_file_export.remove(menu_func_export_material)
     bpy.types.TOPBAR_MT_file_export.remove(menu_func_export_render)

@@ -32,7 +32,7 @@ USAGE:
     python3 graft_skeleton.py <original.bin> <modified.bin> <output.bin>
 
 Requires both files to use the confirmed VuAnimatedModelAsset render-mesh
-format (see vu_bin_importer.py's format notes) and to have the SAME bone
+format (see vu_bin_importer_exporter_by_antothegoanimator.py's format notes) and to have the SAME bone
 count in both bone tables (a hard requirement -- if the modded file's
 skeleton has a different number of bones than the original, this can't
 safely graft one onto the other, since vertex joint indices are assigned
@@ -55,8 +55,8 @@ def u32(data, pos):
 def _load_find_render_mesh_chunks():
     here = os.path.dirname(os.path.abspath(__file__))
     candidates = [
-        os.path.join(here, 'vu_bin_importer.py'),
-        '/mnt/user-data/uploads/vu_bin_importer.py',
+        os.path.join(here, 'vu_bin_importer_exporter_by_antothegoanimator.py'),
+        '/mnt/user-data/uploads/vu_bin_importer_exporter_by_antothegoanimator.py',
     ]
     src = None
     for c in candidates:
@@ -64,7 +64,7 @@ def _load_find_render_mesh_chunks():
             src = open(c).read()
             break
     if src is None:
-        raise RuntimeError("Couldn't find vu_bin_importer.py to borrow its mesh-chunk finder from.")
+        raise RuntimeError("Couldn't find vu_bin_importer_exporter_by_antothegoanimator.py to borrow its mesh-chunk finder from.")
     ns = {'struct': struct}
     for name in ('try_parse_bone_table', 'find_render_mesh_chunks'):
         m = re.search(rf'^def {name}\(.*?\n(?=^def |^class |\Z)', src, re.M | re.S)

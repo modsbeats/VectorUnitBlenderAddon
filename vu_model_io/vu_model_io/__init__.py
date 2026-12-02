@@ -1,6 +1,6 @@
 bl_info = {
     "name": "Vector Unit Model + Collision Mesh (Beach Buggy Racing engine)",
-    "author": "reverse engineered from Bunny.pmr + vu.zip",
+    "author": "Mods The Go Animator",
     "version": (1, 2, 2),
     "blender": (3, 6, 0),
     "location": "File > Import / Export > Vector Unit Model",

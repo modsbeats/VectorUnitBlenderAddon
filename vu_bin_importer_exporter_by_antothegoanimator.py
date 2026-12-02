@@ -1,6 +1,6 @@
 bl_info = {
     "name": "Vector Unit Asset Importer/Exporter (.bin)",
-    "author": "Antonio And Cameras Go Animate",
+    "author": "Cameras Go Animate",
     "version": (0, 2, 0),
     "blender": (3, 6, 0),
     "location": "File > Import/Export > Vector Unit Asset (.bin)",

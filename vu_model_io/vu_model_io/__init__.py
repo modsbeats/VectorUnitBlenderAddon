@@ -1,7 +1,7 @@
 bl_info = {
-    "name": "Vector Unit Model + Collision Mesh (Beach Buggy Racing engine)",
+    "name": "Vector Unit Model, Collision & Animation (Beach Buggy Racing engine)",
     "author": "Mods Beats",
-    "version": (1, 2, 2),
+    "version": (1, 3, 2),
     "blender": (3, 6, 0),
     "location": "File > Import / Export > Vector Unit Model",
     "description": "Import and export Vector Unit static and skinned model assets",
@@ -22,7 +22,7 @@ from mathutils import Matrix, Vector
 # next to new code. Reload them (in dependency order) whenever they are already loaded.
 import importlib
 import sys
-for _n in ("vu_format", "vu_build", "vu_collision"):
+for _n in ("vu_format", "vu_build", "vu_collision", "vu_anim"):
     _m = sys.modules.get(__name__ + "." + _n)
     if _m is not None:
         importlib.reload(_m)
@@ -30,9 +30,13 @@ for _n in ("vu_format", "vu_build", "vu_collision"):
 from . import vu_format as F
 from . import vu_build as B
 from . import vu_collision as C
+from . import vu_anim as AN
+
+import numpy as np
 
 _REQUIRED = {B: ("packed_tangent_ok", "tri_tangent", "orthonormal_tangent", "normalize_weights"),
-             F: ("validate_model", "detect_layout"), C: ("build_collision", "validate_collision")}
+             F: ("validate_model", "detect_layout"), C: ("build_collision", "validate_collision"),
+             AN: ("anim_to_basis", "basis_to_anim", "read_animation")}
 
 
 def _check_fresh():
@@ -232,7 +236,11 @@ def _load_any(filepath):
         return 'model', F.read_model(data)
     except Exception as ex:
         errs.append("model: %s" % ex)
-    raise ValueError("not a Vector Unit model or collision mesh (%s)" % "; ".join(errs))
+    try:
+        return 'animation', AN.read_animation(data)
+    except Exception as ex:
+        errs.append("animation: %s" % ex)
+    raise ValueError("not a Vector Unit model, collision mesh or animation (%s)" % "; ".join(errs))
 
 
 def _import_collision(context, cm, stem, opts):
@@ -269,12 +277,23 @@ def _import_collision(context, cm, stem, opts):
     return root, [obj]
 
 
+def _node_worlds(model):
+    """World matrix (column-vector convention) of every static node. The file stores row-vector matrices."""
+    worlds = {}
+    for i, n in enumerate(model.nodes):
+        L = np.array(n.matrix, dtype=np.float64).reshape(4, 4).T
+        worlds[i] = L if n.parent < 0 else worlds[n.parent] @ L
+    return worlds
+
+
 def import_vu(context, filepath, opts):
     _check_fresh()
     kind, model = _load_any(filepath)
     stem = os.path.splitext(os.path.basename(filepath))[0]
     if kind == 'collision':
         return _import_collision(context, model, stem, opts)
+    if kind == 'animation':
+        return _import_animation(context, model, stem, opts)
 
     root = bpy.data.objects.new(stem, None)
     root.empty_display_type = 'PLAIN_AXES'
@@ -292,9 +311,18 @@ def import_vu(context, filepath, opts):
         arm_obj = _build_armature(context, model, root, stem, opts.get('face_front', True))
 
     mesh_node = {n.mesh: n.name for n in model.nodes if n.mesh >= 0}
+    node_world = _node_worlds(model) if not model.animated else {}
     made = []
     for mi in range(len(model.meshes)):
-        made.append(_build_mesh(context, model, mi, root, arm_obj, mesh_node.get(mi), opts))
+        obj = _build_mesh(context, model, mi, root, arm_obj, mesh_node.get(mi), opts)
+        ni = next((i for i, n in enumerate(model.nodes) if n.mesh == mi), None)
+        if ni is not None and not model.animated:
+            obj['vu_node'] = ni                                    # remembered so export can rebuild the node matrix
+            W = node_world[ni]
+            if not np.allclose(W, np.eye(4)):
+                conv = np.diag([-1.0, -1.0, 1.0, 1.0]) if opts.get('face_front', True) else np.eye(4)
+                obj.matrix_world = Matrix((conv @ W @ conv).tolist())
+        made.append(obj)
 
     for o in context.view_layer.objects:
         o.select_set(False)
@@ -304,6 +332,158 @@ def import_vu(context, filepath, opts):
 
 
 # =============================================================== EXPORT
+# =============================================================== ANIMATION
+def _find_armature(context):
+    """Active armature, or the armature belonging to the active/selected object, or the only armature in the file."""
+    cands = []
+    ao = context.active_object
+    if ao is not None:
+        cands.append(ao)
+        cands.extend(list(ao.children))
+        if ao.parent is not None:
+            cands.append(ao.parent)
+            cands.extend(list(ao.parent.children))
+        for m in getattr(ao, 'modifiers', []):
+            if m.type == 'ARMATURE' and m.object is not None:
+                cands.append(m.object)
+    cands.extend(context.selected_objects)
+    for o in cands:
+        if o is not None and o.type == 'ARMATURE':
+            return o
+    arms = [o for o in context.view_layer.objects if o.type == 'ARMATURE']
+    if len(arms) == 1:
+        return arms[0]
+    raise RuntimeError("Select the model's armature first (import the .vap model, then import the animation).")
+
+
+def _anim_setup(arm_obj):
+    """Engine bind bones, Blender rest matrices (root space) and the face-turn matrix for this armature."""
+    root = arm_obj.parent if (arm_obj.parent is not None and 'vu_materials' in arm_obj.parent) else None
+    ff = _flag(root, 'vu_face_front', True)
+    conv = RZ180 if ff else Matrix.Identity(4)
+    root_inv = root.matrix_world.inverted() if root is not None else Matrix.Identity(4)
+    bones, _ = _export_bones(arm_obj, root_inv, conv)
+    to_root = root_inv @ arm_obj.matrix_world
+    rest = [np.array(to_root @ arm_obj.data.bones[b.name].matrix_local, dtype=np.float64) for b in bones]
+    return bones, rest, np.array(conv, dtype=np.float64), root
+
+
+def _basis_channels(basis_frames):
+    """list[f][b] 4x4 -> loc (nb,nf,3), quat (nb,nf,4 w,x,y,z), scale (nb,nf,3) with quaternion continuity."""
+    nf = len(basis_frames)
+    nb = len(basis_frames[0]) if nf else 0
+    loc = np.zeros((nb, nf, 3)); quat = np.zeros((nb, nf, 4)); sc = np.ones((nb, nf, 3))
+    for b in range(nb):
+        prev = None
+        for f in range(nf):
+            p, R, s = AN.decompose(np.asarray(basis_frames[f][b], dtype=np.float64))
+            q = np.array(AN.mat3_to_quat(R))
+            if prev is not None and float(np.dot(q, prev)) < 0:
+                q = -q
+            prev = q
+            loc[b, f], quat[b, f], sc[b, f] = p, q, s
+    return loc, quat, sc
+
+
+def _apply_action(context, arm_obj, names, loc, quat, sc, action_name, start_frame):
+    """Create an Action holding sampled pose-bone keys. Uses the fast curve API (new slotted actions on
+    Blender 4.4+/5.x, legacy fcurves before that) and falls back to keyframe_insert."""
+    nb, nf = loc.shape[0], loc.shape[1]
+    frames = [start_frame + i for i in range(nf)]
+    for pb in arm_obj.pose.bones:
+        pb.rotation_mode = 'QUATERNION'
+    arm_obj.animation_data_create()
+    action = bpy.data.actions.new(action_name)
+    channels = []                                    # (bone, data_path, index, values[nf])
+    for b, name in enumerate(names):
+        for k in range(3):
+            channels.append((name, 'location', k, loc[b, :, k]))
+        for k in range(4):
+            channels.append((name, 'rotation_quaternion', k, quat[b, :, k]))
+        for k in range(3):
+            channels.append((name, 'scale', k, sc[b, :, k]))
+    try:
+        if hasattr(action, 'slots'):                 # Blender 4.4+ layered actions
+            slot = action.slots.new(id_type='OBJECT', name=arm_obj.name)
+            layer = action.layers.new(name="Layer")
+            strip = layer.strips.new(type='KEYFRAME')
+            bag = strip.channelbag(slot, ensure=True)
+            new_curve = lambda dp, idx, grp: bag.fcurves.new(data_path=dp, index=idx)
+            arm_obj.animation_data.action = action
+            arm_obj.animation_data.action_slot = slot
+        else:
+            new_curve = lambda dp, idx, grp: action.fcurves.new(data_path=dp, index=idx, action_group=grp)
+            arm_obj.animation_data.action = action
+        for name, prop, idx, vals in channels:
+            fc = new_curve('pose.bones["%s"].%s' % (name, prop), idx, name)
+            fc.keyframe_points.add(nf)
+            co = np.empty(nf * 2, dtype=np.float32)
+            co[0::2] = frames
+            co[1::2] = vals
+            fc.keyframe_points.foreach_set('co', co.tolist())
+            for kp in fc.keyframe_points:
+                kp.interpolation = 'LINEAR'
+            fc.update()
+    except Exception as ex:                          # last resort: slow but version-independent
+        print("VU animation: fast curve API failed (%s); using keyframe_insert" % ex)
+        arm_obj.animation_data.action = action
+        for i, f in enumerate(frames):
+            for b, name in enumerate(names):
+                pb = arm_obj.pose.bones[name]
+                pb.location = tuple(loc[b, i]); pb.rotation_quaternion = tuple(quat[b, i]); pb.scale = tuple(sc[b, i])
+                pb.keyframe_insert('location', frame=f, group=name)
+                pb.keyframe_insert('rotation_quaternion', frame=f, group=name)
+                pb.keyframe_insert('scale', frame=f, group=name)
+    return action
+
+
+def _import_animation(context, anim, stem, opts):
+    arm_obj = _find_armature(context)
+    bones, rest, conv, root = _anim_setup(arm_obj)
+    if anim.nbones != len(bones):
+        raise RuntimeError("This animation drives %d bones but the armature '%s' has %d - import the matching model first."
+                           % (anim.nbones, arm_obj.name, len(bones)))
+    basis = AN.anim_to_basis(anim, bones, rest, conv)
+    loc, quat, sc = _basis_channels(basis)
+    start = context.scene.frame_start if opts.get('anim_at_current') else 1
+    action = _apply_action(context, arm_obj, [b.name for b in bones], loc, quat, sc, stem, start)
+    action['vu_loop'] = int(anim.flag)
+    action['vu_bbox'] = [float(x) for x in anim.bbox]
+    action['vu_frames'] = int(anim.nframes)
+    if opts.get('anim_set_range', True):
+        context.scene.frame_start = start
+        context.scene.frame_end = start + anim.nframes - 1
+        context.scene.render.fps = 30
+    return arm_obj, []
+
+
+def export_animation(context, filepath, opts):
+    arm_obj = _find_armature(context)
+    ad = arm_obj.animation_data
+    if ad is None or ad.action is None:
+        raise RuntimeError("'%s' has no active action to export" % arm_obj.name)
+    bones, rest, conv, root = _anim_setup(arm_obj)
+    scene = context.scene
+    start = int(opts.get('frame_start') or scene.frame_start)
+    end = int(opts.get('frame_end') or scene.frame_end)
+    if end < start:
+        raise RuntimeError("frame range is empty")
+    keep = scene.frame_current
+    basis = []
+    try:
+        for f in range(start, end + 1):
+            scene.frame_set(f)
+            basis.append([np.array(arm_obj.pose.bones[b.name].matrix_basis, dtype=np.float64) for b in bones])
+    finally:
+        scene.frame_set(keep)
+    flag = int(ad.action.get('vu_loop', opts.get('loop', 0)))
+    anim = AN.basis_to_anim(basis, bones, rest, conv, flag)
+    AN.validate_animation(anim)
+    with open(filepath, 'wb') as fh:
+        fh.write(AN.write_animation(anim))
+    return anim
+
+
 def _find_root(objs):
     for ob in objs:
         cur = ob
@@ -352,8 +532,8 @@ def _export_bones(arm_obj, root_inv, conv):
         if 'vu_quat' in b:
             q = tuple(int(x) for x in b['vu_quat'])
         else:
-            qq = (m @ b.matrix_local).to_quaternion().normalized()
-            q = tuple(max(-32767, min(32767, int(round(c * 32767)))) for c in (qq.w, qq.x, qq.y, qq.z))
+            Rb = np.array((m @ b.matrix_local).to_3x3(), dtype=np.float64)       # engine bone frame from the Blender bone
+            q = tuple(int(x) for x in AN.rot_to_raw(Rb))
         sc = tuple(b['vu_scale']) if 'vu_scale' in b else (1.0, 1.0, 1.0)
         out.append(F.Bone(b.name, index[b.parent.name] if b.parent else -1, tuple(head), q, sc))
     return out, index
@@ -559,6 +739,32 @@ def _export_collision(context, filepath, opts, sel, root):
     return cm
 
 
+def _update_node_matrices(nodes, meshes_in, root_inv, conv):
+    """Rebuild the matrix of every mesh node from its object's transform. Unchanged nodes keep their exact stored
+    values (so an untouched round trip stays byte-exact)."""
+    c = np.array(conv, dtype=np.float64)
+    obj_of = {}
+    for mi in meshes_in:
+        o = mi['obj']
+        if 'vu_node' in o:
+            obj_of[int(o['vu_node'])] = o
+    stored = {}
+    new_world = {}
+    for i, n in enumerate(nodes):
+        L = np.array(n.matrix, dtype=np.float64).reshape(4, 4).T
+        stored[i] = L if n.parent < 0 else stored[n.parent] @ L
+        if i in obj_of:
+            ow = np.array(root_inv @ obj_of[i].matrix_world, dtype=np.float64)
+            new_world[i] = c @ ow @ c                      # Blender space -> file space (c is its own inverse)
+        else:
+            new_world[i] = new_world[n.parent] @ L if n.parent >= 0 else L
+        if i in obj_of and not np.allclose(new_world[i], stored[i], atol=1e-5):
+            parent_world = new_world[n.parent] if n.parent >= 0 else np.eye(4)
+            local = np.linalg.inv(parent_world) @ new_world[i]
+            n.matrix = tuple(float(x) for x in local.T.flatten())      # back to the file's row-vector layout
+        # else: keep n.matrix exactly as stored
+
+
 def export_vu(context, filepath, opts):
     _check_fresh()
     sel = list(context.selected_objects)
@@ -621,7 +827,10 @@ def export_vu(context, filepath, opts):
         any_color = False
         group_ids = {0}
         for obj in mesh_objs:
-            matrix = conv @ root_inv @ obj.matrix_world
+            if 'vu_node' in obj and root is not None and 'vu_nodes' in root:
+                matrix = conv                       # vertices stay in node-local space; the object's transform becomes the node matrix
+            else:
+                matrix = conv @ root_inv @ obj.matrix_world
             chunks, has_col = _mesh_input(context, obj, matrix, opts, bone_index,
                                           skinned, layouts, materials, fv)
             any_color |= has_col
@@ -650,6 +859,7 @@ def export_vu(context, filepath, opts):
         if root is not None and 'vu_nodes' in root:
             for name, mat, mesh, parent in json.loads(root['vu_nodes']):
                 nodes.append(F.Node(name, mat, newidx.get(mesh, -1) if mesh >= 0 else -1, parent))
+            _update_node_matrices(nodes, meshes_in, root_inv, conv)
         used = {n.mesh for n in nodes if n.mesh >= 0}
         if not nodes:
             nodes.append(F.Node(stem, IDENT, -1, -1))
@@ -677,6 +887,8 @@ class IMPORT_OT_vu_model(bpy.types.Operator, ImportHelper):
     filter_glob: StringProperty(default="*.*", options={'HIDDEN'})
     armature: BoolProperty(name="Import Skeleton", default=True,
                            description="Create an armature + vertex groups for skinned models")
+    anim_set_range: BoolProperty(name="Set scene range / 30 fps (animations)", default=True)
+    anim_at_current: BoolProperty(name="Start animation at the scene start frame", default=False)
     flip_v: BoolProperty(name="Flip V (game UVs start at the top)", default=True,
                          description="The engine's V=0 is the TOP of the texture; Blender's is the bottom. "
                                      "Keep on so UVs line up with the texture and export back correctly")
@@ -686,10 +898,14 @@ class IMPORT_OT_vu_model(bpy.types.Operator, ImportHelper):
 
     def execute(self, context):
         try:
-            root, made = import_vu(context, self.filepath, {'armature': self.armature, 'flip_v': self.flip_v, 'face_front': self.face_front})
+            root, made = import_vu(context, self.filepath, {'armature': self.armature, 'flip_v': self.flip_v, 'face_front': self.face_front,
+                         'anim_set_range': self.anim_set_range, 'anim_at_current': self.anim_at_current})
         except Exception as ex:
             self.report({'ERROR'}, "VU import failed: %s" % ex)
             return {'CANCELLED'}
+        if not made and root is not None and root.type == 'ARMATURE':
+            self.report({'INFO'}, "Imported animation onto '%s'" % root.name)
+            return {'FINISHED'}
         self.report({'INFO'}, "Imported %d mesh object(s) - coordinates kept exactly as XYZ (Z-up), no axis conversion" % len(made))
         return {'FINISHED'}
 
@@ -815,15 +1031,42 @@ class VIEW3D_PT_vu_collision(bpy.types.Panel):
                 box.label(text="%d  %s" % (i, m.name), icon='CHECKMARK' if ok else 'ERROR')
 
 
+class EXPORT_OT_vu_animation(bpy.types.Operator, ExportHelper):
+    """Export the armature's active action as a Vector Unit animation (sampled once per frame)"""
+    bl_idname = "export_scene.vu_animation"
+    bl_label = "Export Vector Unit Animation"
+    filename_ext = ".vap"
+    filter_glob: StringProperty(default="*.*", options={'HIDDEN'})
+    use_scene_range: BoolProperty(name="Use scene frame range", default=True,
+                                  description="Export scene start..end; off = the action's own frame range")
+    loop: BoolProperty(name="Loop flag", default=False,
+                       description="Only used when the action was not imported from a Vector Unit file")
+
+    def execute(self, context):
+        try:
+            if self.use_scene_range:
+                fs = fe = None
+            else:
+                ad = _find_armature(context).animation_data
+                fs, fe = (int(x) for x in ad.action.frame_range)
+            anim = export_animation(context, self.filepath, {'frame_start': fs, 'frame_end': fe, 'loop': int(self.loop)})
+        except Exception as ex:
+            self.report({'ERROR'}, "VU animation export failed: %s" % ex)
+            return {'CANCELLED'}
+        self.report({'INFO'}, "Exported %d frames x %d bones" % (anim.nframes, anim.nbones))
+        return {'FINISHED'}
+
+
 def _menu_import(self, context):
     self.layout.operator(IMPORT_OT_vu_model.bl_idname, text="Vector Unit Model")
 
 
 def _menu_export(self, context):
     self.layout.operator(EXPORT_OT_vu_model.bl_idname, text="Vector Unit Model")
+    self.layout.operator(EXPORT_OT_vu_animation.bl_idname, text="Vector Unit Animation")
 
 
-classes = (IMPORT_OT_vu_model, EXPORT_OT_vu_model, VU_OT_add_collision_material,
+classes = (IMPORT_OT_vu_model, EXPORT_OT_vu_model, EXPORT_OT_vu_animation, VU_OT_add_collision_material,
            VU_OT_create_collision_materials, MATERIAL_PT_vu_collision, VIEW3D_PT_vu_collision)
 
 

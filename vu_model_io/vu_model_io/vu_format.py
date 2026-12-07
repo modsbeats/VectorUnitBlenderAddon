@@ -19,7 +19,7 @@ File layout (little endian) - reverse engineered, validated on 961 files:
   static   : u32 nRoots ; node tree (depth-first)
                node = cstr name, f32[16] matrix, u8 hasMesh, [u32 meshIndex if hasMesh], u32 nChildren
   animated : u32 nBones ; char[32] name[n] ; i32 parent[n] ;
-             n x {f32 pos[3], i16 quat[4] (W,X,Y,Z /32767), f32 scale[3]} ; f32[8] bbox
+             n x {f32 pos[3], i16 quat[4] (X,Y,Z,W /32767; row-vector/transposed convention), f32 scale[3]} ; f32[8] bbox
 """
 import struct
 
@@ -180,6 +180,8 @@ def _read_nodes(d, r):
 
 def _read_skeleton(d, r):
     nb = r.u32()
+    if nb * 68 + 32 > len(d) - r.o:
+        raise ValueError("corrupt skeleton header")
     names = []
     for _ in range(nb):
         names.append(d[r.o:r.o + 32].split(b'\0')[0].decode('latin1')); r.o += 32
@@ -206,10 +208,13 @@ def read_model(d):
     raw_groups = []
     for _ in range(r.u32()):
         stride = r.u32(); size = r.u32()
-        if stride == 0 or size % stride:
+        if stride == 0 or size % stride or size > len(d) - r.o:
             raise ValueError("corrupt vertex buffer header")
         vo = r.o; r.o += size
-        ni = r.u32(); io = r.o; r.o += 2 * ni
+        ni = r.u32(); io = r.o
+        if 2 * ni > len(d) - r.o:
+            raise ValueError("corrupt index buffer header")
+        r.o += 2 * ni
         raw_groups.append((stride, size // stride, vo, ni, io))
     tail = r.o
     # decide static/animated by which tail parses to exact EOF

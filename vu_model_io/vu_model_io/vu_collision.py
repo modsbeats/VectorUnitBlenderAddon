@@ -44,13 +44,16 @@ class CollisionMesh:
 def read_collision(d):
     m = CollisionMesh()
     o = 0
-    nv = struct.unpack_from('<I', d, o)[0]; o += 4
+    def need(count, size):
+        if count < 0 or count * size > len(d) - o:
+            raise ValueError("corrupt or wrong file type (count runs past the end of the file)")
+    nv = struct.unpack_from('<I', d, o)[0]; o += 4; need(nv, 16)
     m.verts = [struct.unpack_from('<4f', d, o + 16 * i) for i in range(nv)]; o += 16 * nv
-    ni = struct.unpack_from('<I', d, o)[0]; o += 4
+    ni = struct.unpack_from('<I', d, o)[0]; o += 4; need(ni, 2)
     m.indices = list(struct.unpack_from('<%dH' % ni, d, o)); o += 2 * ni
-    nt = struct.unpack_from('<I', d, o)[0]; o += 4
+    nt = struct.unpack_from('<I', d, o)[0]; o += 4; need(nt, 1)
     m.tri_bytes = list(d[o:o + nt]); o += nt
-    nm = struct.unpack_from('<I', d, o)[0]; o += 4
+    nm = struct.unpack_from('<I', d, o)[0]; o += 4; need(nm, 44)
     for _ in range(nm):
         name = d[o:o + 32].split(b'\0')[0].decode('latin1')
         cosv, a, cnt, c, dd = struct.unpack_from('<f4H', d, o + 32)
@@ -60,10 +63,10 @@ def read_collision(d):
     m.version, m.cur = struct.unpack_from('<2i', d, o + 48)
     if d[o + 56] != 1 or d[o + 57:o + 81] != bytes(24):
         raise ValueError("unsupported BVH variant")
-    m.node_cap, size = struct.unpack_from('<2i', d, o + 81); o += 89
+    m.node_cap, size = struct.unpack_from('<2i', d, o + 81); o += 89; need(size, 16)
     m.nodes = [struct.unpack_from('<6HI', d, o + 16 * i) for i in range(size)]; o += 16 * size
     m.trav = struct.unpack_from('<i', d, o)[0]; o += 4
-    m.sub_cap, k = struct.unpack_from('<2i', d, o); o += 8
+    m.sub_cap, k = struct.unpack_from('<2i', d, o); o += 8; need(k, 32)
     for i in range(k):
         v = struct.unpack_from('<6H2I3I', d, o + 32 * i)
         m.subtrees.append((v[0:3], v[3:6], v[6], v[7], v[8:11]))

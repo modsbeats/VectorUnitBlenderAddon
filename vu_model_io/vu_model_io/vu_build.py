@@ -3,6 +3,7 @@ Pure-Python glue between Blender-style per-corner mesh data and the VU container
 No bpy import -> unit-testable outside Blender.
 """
 import math
+import struct
 
 try:
     from . import vu_format as F
@@ -82,16 +83,48 @@ def compute_tangents(pos, nor, uv, tris, nverts):
         out.append(tuple(a / l for a in t))
     return out
 
-def pick_layout(skinned, tangents, colors):
+PLATFORMS = ('mobile', 'pc', 'ps4')          # Android Beach Buggy Racing 1 (reference), PC, PS4 (BBR1)
+
+
+def platform_of(layouts):
+    """Which platform's vertex format a set of layouts belongs to."""
+    if any(c in F.WIDE_CODES for l in layouts for c in l):
+        return 'pc'
+    if any('u' in l for l in layouts):
+        return 'ps4'
+    return 'mobile'
+
+
+def convert_layout(layout, platform):
+    """Re-express a vertex layout for another platform.
+       mobile : 8-bit normal/tangent, float UV (the Android BBR1 layout, 36 bytes skinned)
+       pc     : 16-bit snorm normal/tangent, float UV (44 bytes skinned)
+       ps4    : 8-bit normal/tangent, half-float UV (32 bytes skinned)"""
+    mob = layout.translate(str.maketrans({'n': 'N', 'h': 'N', 'F': 'N', 't': 'T', 'j': 'T', 'G': 'T', 'X': None, 'u': 'U'}))
+    if platform == 'pc':
+        return mob.translate(str.maketrans('NT', 'nt'))
+    if platform == 'ps4':
+        return mob.replace('U', 'u')
+    return mob
+
+
+def pick_layout(skinned, tangents, colors, platform='mobile'):
     if skinned:
-        return 'PNTUWI' if tangents else ('PNUWIC' if colors else 'PNUWI')
-    if tangents and colors:
-        return 'PNTUC'
-    if tangents:
-        return 'PNTU'
-    if colors:
-        return 'PNUC'
-    return 'PNU'
+        lay = 'PNTUWI' if tangents else ('PNUWIC' if colors else 'PNUWI')
+    elif tangents and colors:
+        lay = 'PNTUC'
+    elif tangents:
+        lay = 'PNTU'
+    elif colors:
+        lay = 'PNUC'
+    else:
+        lay = 'PNU'
+    return convert_layout(lay, platform) if platform != 'mobile' else lay
+
+
+def _unit(v):
+    l = math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+    return (v[0] / l, v[1] / l, v[2] / l) if l > 0 else (0.0, 0.0, 0.0)
 
 # ------------------------------------------------------------------ import side
 def extract_mesh(model, mi):
@@ -116,10 +149,14 @@ def extract_mesh(model, mi):
                 if key not in remap:
                     d = {'pos': g.pos[vi]}
                     L = g.layout
-                    if 'N' in L: d['nor'] = dec_normal(g.nor[vi])
-                    if 'U' in L: d['uv'] = g.uv[vi]
+                    nc, tc = F.normal_code(L), F.tangent_code(L)
+                    if nc: d['nor'] = dec_normal(g.nor[vi]) if nc == 'N' else _unit(F.decode_vec(nc, g.nor[vi]))
+                    if F.uv_code(L): d['uv'] = tuple(g.uv[vi])
                     if 'C' in L: d['col'] = tuple(x / 255.0 for x in g.col[vi])
-                    if 'T' in L: d['tan'] = pack_s8x4(g.tan[vi])
+                    if tc:
+                        # Blender keeps tangents as packed 8-bit ints; PC's wider tangents are re-expanded on export
+                        d['tan'] = pack_s8x4(g.tan[vi]) if tc == 'T' else pack_s8x4(F.encode_vec('T', _unit(F.decode_vec(tc, g.tan[vi]))))
+                    if 'X' in L: d['xtra'] = struct.unpack('<2i', g.xtra[vi])
                     if 'W' in L:
                         d['wi'] = g.idx[vi]; d['ww'] = g.wgt[vi]
                     remap[key] = len(verts); verts.append(d)
@@ -152,16 +189,22 @@ def assemble(materials, meshes, group_layouts, bones=None, nodes=None, skel_bbox
                 for c in tri:
                     key = (tuple(c['pos']), tuple(c['nor']) if 'nor' in c else None,
                            tuple(c['uv']), tuple(c.get('col', ())), tuple(c['tan']) if isinstance(c.get('tan'), (tuple, list)) else c.get('tan'),
-                           tuple(c.get('wi', ())), tuple(c.get('ww', ())))
+                           tuple(c.get('wi', ())), tuple(c.get('ww', ())), tuple(c.get('xtra', ())))
                     vi = cache.get(key)
                     if vi is None:
                         vi = g.nverts
                         g.pos.append(tuple(c['pos']))
-                        if 'N' in L: g.nor.append(enc_normal(c['nor']))
-                        if 'T' in L:
+                        nc, tc = F.normal_code(L), F.tangent_code(L)
+                        if nc: g.nor.append(enc_normal(c['nor']) if nc == 'N' else F.encode_vec(nc, _unit(c['nor'])))
+                        if tc:
                             t = c['tan']
-                            g.tan.append(unpack_s8x4(t) if isinstance(t, int) else enc_normal(t))
-                        if 'U' in L: g.uv.append(tuple(c['uv']))
+                            if tc == 'T':
+                                g.tan.append(unpack_s8x4(t) if isinstance(t, int) else enc_normal(t))
+                            else:
+                                v = F.decode_vec('T', unpack_s8x4(t)) if isinstance(t, int) else _unit(t)
+                                g.tan.append(F.encode_vec(tc, v))
+                        if 'X' in L: g.xtra.append(struct.pack('<2i', *c['xtra']) if 'xtra' in c else bytes(8))
+                        if F.uv_code(L): g.uv.append(tuple(c['uv']))
                         if 'C' in L: g.col.append(enc_color(c['col']) if 'col' in c else (255, 255, 255, 255))
                         if 'W' in L:
                             g.idx.append(tuple(c['wi'])); g.wgt.append(tuple(c['ww']))

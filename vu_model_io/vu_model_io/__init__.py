@@ -1,7 +1,7 @@
 bl_info = {
-    "name": "Vector Unit Model, Collision & Animation (Beach Buggy Racing engine)",
-    "author": "Mods Beats",
-    "version": (1, 3, 2),
+    "name": "Vector Unit Model, Collision & Animation (Beach Buggy Racing: Android, PC, PS4)",
+    "author": "reverse engineered from Bunny.pmr + vu.zip",
+    "version": (1, 4, 0),
     "blender": (3, 6, 0),
     "location": "File > Import / Export > Vector Unit Model",
     "description": "Import and export Vector Unit static and skinned model assets",
@@ -34,8 +34,8 @@ from . import vu_anim as AN
 
 import numpy as np
 
-_REQUIRED = {B: ("packed_tangent_ok", "tri_tangent", "orthonormal_tangent", "normalize_weights"),
-             F: ("validate_model", "detect_layout"), C: ("build_collision", "validate_collision"),
+_REQUIRED = {B: ("packed_tangent_ok", "tri_tangent", "orthonormal_tangent", "normalize_weights", "convert_layout"),
+             F: ("validate_model", "detect_layout", "tangent_code", "decode_vec"), C: ("build_collision", "validate_collision"),
              AN: ("anim_to_basis", "basis_to_anim", "read_animation")}
 
 
@@ -186,6 +186,12 @@ def _build_mesh(context, model, mi, root, arm_obj, node_name, opts):
         ta = mesh.attributes.new('vu_tan', 'INT', 'POINT')
         ta.data.foreach_set('value', [v.get('tan', 0) for v in verts])
 
+    # PC-only opaque bytes (kept verbatim so they round-trip)
+    if any('xtra' in v for v in verts):
+        for k in (0, 1):
+            xa = mesh.attributes.new('vu_xtra%d' % k, 'INT', 'POINT')
+            xa.data.foreach_set('value', [v.get('xtra', (0, 0))[k] for v in verts])
+
     mesh.update()
     obj = bpy.data.objects.new(name, mesh)
     context.collection.objects.link(obj)
@@ -223,7 +229,7 @@ _COL_COLORS = {'Rock': (0.45, 0.45, 0.45), 'Snow': (0.9, 0.9, 1.0), 'Ice': (0.5,
                'Plastic': (0.9, 0.3, 0.3), 'Ramp': (0.9, 0.6, 0.1), 'None': (0.8, 0.0, 0.8)}
 
 
-def _load_any(filepath):
+def _load_any(filepath, platform=None):
     """Detect and parse either a collision mesh or a render model (extension is irrelevant)."""
     with open(filepath, 'rb') as fh:
         data = fh.read()
@@ -233,7 +239,7 @@ def _load_any(filepath):
     except Exception as ex:
         errs.append("collision mesh: %s" % ex)
     try:
-        return 'model', F.read_model(data)
+        return 'model', F.read_model(data, platform)
     except Exception as ex:
         errs.append("model: %s" % ex)
     try:
@@ -288,7 +294,8 @@ def _node_worlds(model):
 
 def import_vu(context, filepath, opts):
     _check_fresh()
-    kind, model = _load_any(filepath)
+    plat = {'ANDROID': 'mobile', 'PC': 'pc', 'PS4': 'ps4'}.get((opts.get('vertex_format') or 'AUTO').upper())
+    kind, model = _load_any(filepath, plat)
     stem = os.path.splitext(os.path.basename(filepath))[0]
     if kind == 'collision':
         return _import_collision(context, model, stem, opts)
@@ -300,6 +307,7 @@ def import_vu(context, filepath, opts):
     context.collection.objects.link(root)
     root['vu_materials'] = json.dumps(model.materials)
     root['vu_layouts'] = json.dumps([g.layout for g in model.groups])
+    root['vu_platform'] = B.platform_of([g.layout for g in model.groups])
     root['vu_animated'] = 1 if model.animated else 0
     root['vu_face_front'] = 1 if opts.get('face_front', True) else 0
     root['vu_flip_v'] = 1 if opts.get('flip_v', True) else 0
@@ -563,6 +571,9 @@ def _mesh_input(context, obj, matrix, opts, bone_index, skinned, layouts, materi
                 col_point = vals
             else:
                 col_corner = vals
+        xa0, xa1 = me.attributes.get('vu_xtra0'), me.attributes.get('vu_xtra1')
+        xtra_point = ([(a.value, b.value) for a, b in zip(xa0.data, xa1.data)]
+                      if (xa0 is not None and xa1 is not None and xa0.domain == 'POINT') else None)
         tana = me.attributes.get('vu_tan')
         tan_point = [d.value for d in tana.data] if (tana is not None and tana.domain == 'POINT') else None
         chunka = me.attributes.get('vu_chunk')
@@ -601,7 +612,7 @@ def _mesh_input(context, obj, matrix, opts, bone_index, skinned, layouts, materi
 
         # tangents: keep stored ones only while they are valid unit vectors; generate every other one
         # (missing/zero tangents break normal mapping and made the file unreadable for older readers)
-        need_tan = any(('T' in layouts[c['group']]) if c['group'] < len(layouts) else opts['tangents']
+        need_tan = any(bool(F.tangent_code(layouts[c['group']])) if c['group'] < len(layouts) else opts['tangents']
                        for c in chunks.values())
         tan_ok = [B.packed_tangent_ok(x) for x in tan_point] if tan_point is not None else None
         gen_needed = need_tan and (tan_point is None or not all(tan_ok))
@@ -629,6 +640,8 @@ def _mesh_input(context, obj, matrix, opts, bone_index, skinned, layouts, materi
                         c['col'] = col_point[vi]
                     elif col_corner is not None:
                         c['col'] = col_corner[li]
+                    if xtra_point is not None:
+                        c['xtra'] = xtra_point[vi]
                     if tan_ok is not None and tan_ok[vi]:
                         c['tan'] = tan_point[vi]
                     elif gen_needed:
@@ -844,12 +857,19 @@ def export_vu(context, filepath, opts):
             context.view_layer.update()
 
     ngroups = max(group_ids) + 1
+    # platform: KEEP = whatever the model was imported as (new groups follow the same platform), or force one
+    want = (opts.get('platform') or 'KEEP').upper()
+    kept = (root.get('vu_platform') if root is not None and root.get('vu_platform') in B.PLATFORMS else None) or \
+        (B.platform_of(layouts) if layouts else 'mobile')
+    target = {'PC': 'pc', 'PS4': 'ps4', 'MOBILE': 'mobile'}.get(want, kept)
     glayouts = list(layouts[:ngroups])
     while len(glayouts) < ngroups:
-        glayouts.append(B.pick_layout(skinned, opts['tangents'], any_color and opts['colors']))
+        glayouts.append(B.pick_layout(skinned, opts['tangents'], any_color and opts['colors'], target))
     for gi, lay in enumerate(glayouts):
         if skinned != ('W' in lay):                       # keep file kind consistent
-            glayouts[gi] = B.pick_layout(skinned, 'T' in lay, 'C' in lay)
+            glayouts[gi] = B.pick_layout(skinned, bool(F.tangent_code(lay)), 'C' in lay, target)
+        elif want in ('PC', 'PS4', 'MOBILE'):
+            glayouts[gi] = B.convert_layout(lay, target)
 
     # nodes (static only)
     nodes = None
@@ -892,6 +912,13 @@ class IMPORT_OT_vu_model(bpy.types.Operator, ImportHelper):
     flip_v: BoolProperty(name="Flip V (game UVs start at the top)", default=True,
                          description="The engine's V=0 is the TOP of the texture; Blender's is the bottom. "
                                      "Keep on so UVs line up with the texture and export back correctly")
+    vertex_format: EnumProperty(
+        name="Vertex format", default='AUTO',
+        items=[('AUTO', "Auto-detect", "Recognise the platform from the data"),
+               ('ANDROID', "Android (BBR1)", "8-bit normals, float UVs"),
+               ('PC', "PC", "Wide (16-bit / float) normals and tangents"),
+               ('PS4', "PS4 (BBR1)", "Half-float UVs")],
+        description="Force a platform if auto-detection picks the wrong vertex layout (rare, mostly tiny meshes)")
     face_front: BoolProperty(name="Face -Y (Blender front view)", default=True,
                              description="Turn the model 180 degrees about Z so it faces -Y like a normal Blender "
                                          "character. Reversed exactly on export - the file keeps the game's XYZ")
@@ -899,7 +926,8 @@ class IMPORT_OT_vu_model(bpy.types.Operator, ImportHelper):
     def execute(self, context):
         try:
             root, made = import_vu(context, self.filepath, {'armature': self.armature, 'flip_v': self.flip_v, 'face_front': self.face_front,
-                         'anim_set_range': self.anim_set_range, 'anim_at_current': self.anim_at_current})
+                         'anim_set_range': self.anim_set_range, 'anim_at_current': self.anim_at_current,
+                         'vertex_format': self.vertex_format})
         except Exception as ex:
             self.report({'ERROR'}, "VU import failed: %s" % ex)
             return {'CANCELLED'}
@@ -930,6 +958,13 @@ class EXPORT_OT_vu_model(bpy.types.Operator, ExportHelper):
         items=[('AUTO', "Auto", "Use the type the file was imported as"),
                ('RENDER', "Render model", "VuStaticModelAsset / VuAnimatedModelAsset"),
                ('COLLISION', "Collision mesh", "VuCollisionMeshAsset (Bullet BVH is regenerated)")])
+    platform: EnumProperty(
+        name="Platform", default='KEEP',
+        items=[('KEEP', "Same as imported", "Write the vertex format the model was imported with (new meshes: mobile)"),
+               ('MOBILE', "Android (Beach Buggy Racing 1)", "36-byte skinned vertices: 8-bit normals/tangents, float UVs"),
+               ('PC', "PC", "Wider vertices (44 bytes skinned): 16-bit normals/tangents. The exact PC encoding is detected "
+                            "when a PC file is imported; forcing PC on another model assumes 16-bit snorm"),
+               ('PS4', "PS4 (Beach Buggy Racing 1)", "32-byte skinned vertices: half-float UVs (layout from BunnyPS4.pmr)")])
     regen_flags: BoolProperty(name="Regenerate collision edge flags", default=False,
                               description="Always recompute the per-triangle edge flags (done automatically "
                                           "when the geometry was edited after import)")
@@ -938,7 +973,8 @@ class EXPORT_OT_vu_model(bpy.types.Operator, ExportHelper):
         try:
             res = export_vu(context, self.filepath,
                             {'tangents': self.tangents, 'colors': self.colors, 'flip_v': self.flip_v, 'face_front': self.face_front,
-                             'export_type': self.export_type, 'regen_flags': self.regen_flags})
+                             'export_type': self.export_type, 'regen_flags': self.regen_flags,
+                             'platform': self.platform})
         except Exception as ex:
             self.report({'ERROR'}, "VU export failed: %s" % ex)
             return {'CANCELLED'}

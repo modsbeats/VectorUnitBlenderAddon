@@ -2,7 +2,7 @@
 """
 Vector Unit model (+ animations) -> glTF 2.0 binary (.glb)            v8
 
-  python vu_to_gltf.py model.vap [anim1.vap anim2.vap ...] [-o out.glb]
+  python vu_to_gltf.py model.vap [anim1.vap anim2.vap ...] [-o out.glb] [--platform mobile|pc|ps4]
 
 Works on the extension-less files too (.bin / .vap / .sdb / .nfc / .dat) - the type is detected from the content.
 Uses the same readers as the Blender add-on (vu_format.py / vu_anim.py must sit next to this script).
@@ -91,11 +91,13 @@ def _group_vertex_arrays(g):
     pos = np.array(g.pos, dtype=np.float32).reshape(n, 3)
     out = {'POSITION': pos}
     if g.nor:
-        nor = np.array([[c / 127.0 for c in v[:3]] for v in g.nor], dtype=np.float64)
+        nc = F.normal_code(g.layout)                                                  # 8-bit, 16-bit, half or float
+        nor = np.array([F.decode_vec(nc, v) for v in g.nor], dtype=np.float64)
         l = np.linalg.norm(nor, axis=1, keepdims=True); l[l == 0] = 1
         out['NORMAL'] = (nor / l).astype(np.float32)
     if g.tan:
-        t = np.array([[c / 127.0 for c in v[:3]] for v in g.tan], dtype=np.float64)
+        tc = F.tangent_code(g.layout)
+        t = np.array([F.decode_vec(tc, v) for v in g.tan], dtype=np.float64)
         l = np.linalg.norm(t, axis=1, keepdims=True); l[l == 0] = 1
         t = t / l
         out['TANGENT'] = np.concatenate([t, np.ones((n, 1))], axis=1).astype(np.float32)
@@ -111,9 +113,9 @@ def _group_vertex_arrays(g):
     return out
 
 
-def convert(model_path, anim_paths, out_path):
+def convert(model_path, anim_paths, out_path, platform=None):
     with open(model_path, 'rb') as fh:
-        model = F.read_model(fh.read())
+        model = F.read_model(fh.read(), platform)
     F.validate_model(model)
     G = Glb()
 
@@ -241,9 +243,12 @@ def convert(model_path, anim_paths, out_path):
 if __name__ == '__main__':
     args = [a for a in sys.argv[1:]]
     out = None
+    plat = None
     if '-o' in args:
         i = args.index('-o'); out = args[i + 1]; del args[i:i + 2]
+    if '--platform' in args:
+        i = args.index('--platform'); plat = args[i + 1]; del args[i:i + 2]
     if not args:
         print(__doc__)
         sys.exit(1)
-    convert(args[0], args[1:], out or os.path.splitext(args[0])[0] + '.glb')
+    convert(args[0], args[1:], out or os.path.splitext(args[0])[0] + '.glb', plat)

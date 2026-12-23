@@ -7,6 +7,9 @@ content, so .vap / .sdb / .nfc / .dat / .bin / .vuj all work.
   vu_tool.py to-json   FILE [OUT.json]          Template / Project / DB (VUJB), Material, Animation -> editable JSON
   vu_tool.py from-json OUT.json  FILE           JSON -> original binary format (byte-exact when unedited)
   vu_tool.py to-glb    MODEL [ANIM ...] [-o X]  model (+ animations) -> glTF 2.0 (.glb)
+  vu_tool.py pmr       MODEL LAYOUT.pmr         check a PMR layout file against a model (any platform)
+  vu_tool.py pmr-info  LAYOUT.pmr               what a PMR implies (platform, vertex size, container order)
+  --platform mobile|pc|ps4                      force the vertex format of render models (mobile = Android BBR1)
 
 Supported: render models (static / skinned), collision meshes, animations, VUJB (templates, projects, DB),
 materials. Textures, fonts, audio, water maps etc. are not decoded (reported by `info`).
@@ -23,6 +26,10 @@ import vu_collision as C       # noqa: E402
 import vu_anim as AN           # noqa: E402
 import vu_json as J            # noqa: E402
 import vu_material as MAT      # noqa: E402
+import vu_pmr as PMR           # noqa: E402
+
+
+PLATFORM = None          # set by --platform mobile|pc|ps4 (forces the vertex format of render models)
 
 
 def detect(data):
@@ -32,7 +39,7 @@ def detect(data):
             return 'vujb', J.loads(data)
         except Exception:
             pass
-    for kind, fn in (('collision', C.read_collision), ('model', F.read_model), ('animation', AN.read_animation),
+    for kind, fn in (('collision', C.read_collision), ('model', lambda d: F.read_model(d, PLATFORM)), ('animation', AN.read_animation),
                      ('material', MAT.read_material)):
         try:
             return kind, fn(data)
@@ -115,7 +122,11 @@ def from_json(src, out):
 
 
 def main(argv):
-    if len(argv) < 2 or argv[0] not in ('info', 'to-json', 'from-json', 'to-glb'):
+    global PLATFORM
+    argv = list(argv)
+    if '--platform' in argv:
+        i = argv.index('--platform'); PLATFORM = argv[i + 1]; del argv[i:i + 2]
+    if len(argv) < 2 or argv[0] not in ('info', 'to-json', 'from-json', 'to-glb', 'pmr', 'pmr-info'):
         print(__doc__); return 1
     cmd = argv[0]
     if cmd == 'info':
@@ -126,12 +137,27 @@ def main(argv):
         to_json(argv[1], argv[2] if len(argv) > 2 else None)
     elif cmd == 'from-json':
         from_json(argv[1], argv[2])
+    elif cmd == 'pmr-info':
+        for line in PMR.describe_pmr(PMR.parse_pmr(open(argv[1], 'r', errors='replace').read())):
+            print(line)
+    elif cmd == 'pmr':
+        model = F.read_model(open(argv[1], 'rb').read(), PLATFORM)
+        pmr = PMR.parse_pmr(open(argv[2], 'r', errors='replace').read())
+        g = model.groups[0]
+        print("vertex layout detected: %s  (%d bytes/vertex, %s)" % (g.layout, F.layout_stride(g.layout),
+                                                                    'PC' if F.is_pc_layout(g.layout) else 'mobile'))
+        bad = 0
+        for what, a, b, st in PMR.check_pmr(model, pmr):
+            print("  %-26s PMR %-10s file %-10s %s" % (what, a, b, st))
+            bad += st == 'MISMATCH'
+        print("PMR matches the file" if not bad else "%d mismatch(es): the PMR describes a different layout" % bad)
+        return 1 if bad else 0
     elif cmd == 'to-glb':
         import vu_to_gltf
         args = argv[1:]; out = None
         if '-o' in args:
             i = args.index('-o'); out = args[i + 1]; del args[i:i + 2]
-        vu_to_gltf.convert(args[0], args[1:], out or os.path.splitext(args[0])[0] + '.glb')
+        vu_to_gltf.convert(args[0], args[1:], out or os.path.splitext(args[0])[0] + '.glb', PLATFORM)
     return 0
 
 

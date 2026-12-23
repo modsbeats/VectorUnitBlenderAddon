@@ -24,19 +24,66 @@ File layout (little endian) - reverse engineered, validated on 961 files:
 import struct
 
 # ----------------------------------------------------------------- vertex layouts
-# field codes: P pos(3f) N normal(4 s8) T tangent(4 s8) U uv(2f) C color(4 u8)
-#              W weights(4 u8) I bone indices(4 u8)
-LAYOUTS = {
-    'PU':    'PU',        # 20
-    'PNU':   'PNU',       # 24
-    'PNUC':  'PNUC',      # 28
-    'PNTU':  'PNTU',      # 28
-    'PNTUC': 'PNTUC',     # 32
-    'PNUWI': 'PNUWI',     # 32 skinned
-    'PNTUWI':'PNTUWI',    # 36 skinned
-    'PNUWIC':'PNUWIC',    # 36 skinned
+# field codes
+#   P pos f32x3        U uv f32x2        C colour u8x4        W weights u8x4        I bone indices u8x4
+#   mobile : N normal s8x4   T tangent s8x4
+#   PC     : n normal s16x4 (snorm)   t tangent s16x4        h normal f16x4   j tangent f16x4
+#            F normal f32x3           G tangent f32x3        X 8 opaque bytes (kept verbatim)
+#   PS4    : u uv f16x2 (instead of U f32x2) - everything else as mobile; 32-byte skinned vertex
+# PC builds use a wider vertex (e.g. 44 bytes instead of 36 for skinned+tangent: the PMR shows a 32-byte gap instead
+# of 24). Which wide encoding a file uses is detected from the data itself (see detect_layout).
+CODEC = {
+    'P': ('<3f', 12), 'U': ('<2f', 8), 'C': ('<4B', 4), 'W': ('<4B', 4), 'I': ('<4B', 4),
+    'N': ('<4b', 4), 'T': ('<4b', 4),
+    'n': ('<4h', 8), 't': ('<4h', 8), 'h': ('<4H', 8), 'j': ('<4H', 8),
+    'F': ('<3f', 12), 'G': ('<3f', 12), 'X': ('<8s', 8),
+    'u': ('<2e', 4),                       # half-float UV (PS4)
 }
-FIELD_SIZE = {'P': 12, 'N': 4, 'T': 4, 'U': 8, 'C': 4, 'W': 4, 'I': 4}
+FIELD_SIZE = {k: v[1] for k, v in CODEC.items()}
+NORMAL_CODES = 'NnhF'
+TANGENT_CODES = 'TtjG'
+WIDE_CODES = 'nthjFGX'
+UV_CODES = 'Uu'
+
+
+def uv_code(layout):
+    return next((c for c in layout if c in UV_CODES), None)
+
+
+
+def normal_code(layout):
+    return next((c for c in layout if c in NORMAL_CODES), None)
+
+
+def tangent_code(layout):
+    return next((c for c in layout if c in TANGENT_CODES), None)
+
+
+def is_pc_layout(layout):
+    return any(c in WIDE_CODES for c in layout)
+
+
+def decode_vec(code, raw):
+    """raw field -> (x,y,z) floats (not normalised)."""
+    if code in 'NT':
+        return tuple(c / 127.0 for c in raw[:3])
+    if code in 'nt':
+        return tuple(c / 32767.0 for c in raw[:3])
+    if code in 'hj':
+        return struct.unpack('<3e', struct.pack('<3H', *raw[:3]))
+    return tuple(float(c) for c in raw[:3])
+
+
+def encode_vec(code, v):
+    """(x,y,z) floats -> raw field in the group's native form."""
+    if code in 'NT':
+        return tuple(max(-127, min(127, int(round(c * 127.0)))) for c in v[:3]) + (0,)
+    if code in 'nt':
+        return tuple(max(-32767, min(32767, int(round(c * 32767.0)))) for c in v[:3]) + (0,)
+    if code in 'hj':
+        return struct.unpack('<3H', struct.pack('<3e', *[max(-65000.0, min(65000.0, float(c))) for c in v[:3]])) + (0,)
+    return tuple(float(c) for c in v[:3])
+
 
 def layout_stride(l):
     return sum(FIELD_SIZE[c] for c in l)
@@ -44,22 +91,33 @@ def layout_stride(l):
 def _sb(x):
     return x - 256 if x > 127 else x
 
-def _vertex_ok(layout, buf, b, nbones):
-    """Plausibility of ONE vertex decoded with `layout` (position, unit normal, sane UV, valid skin)."""
+def _vertex_ok(layout, buf, b, nbones, strict=False):
+    """Plausibility of ONE vertex decoded with `layout` (position, unit normal, sane UV, valid skin).
+    Returns False, or True / 0.5: with strict=True a zero normal is only 'half plausible' (an axis-aligned float
+    normal such as (0,0,1) looks like zero bytes to the 8-bit layouts, so zeros must not win a tie)."""
     o = 0
     nrm = None
     wts = None
+    soft = False
     for c in layout:
+        fmt, size = CODEC[c]
         if c == 'P':
-            p = struct.unpack_from('<3f', buf, b + o)
+            p = struct.unpack_from(fmt, buf, b + o)
             if not all(x == x and abs(x) < 1e7 for x in p):
                 return False
-        elif c in 'NT':
-            v = [_sb(buf[b + o + k]) / 127.0 for k in range(3)]
+        elif c in NORMAL_CODES or c in TANGENT_CODES:
+            try:
+                v = decode_vec(c, struct.unpack_from(fmt, buf, b + o))
+            except (struct.error, OverflowError, ValueError):
+                return False
+            if not all(x == x and abs(x) < 1e6 for x in v):
+                return False
             ln = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) ** 0.5
-            if c == 'N':
+            if c in NORMAL_CODES:
                 if not (ln == 0 or 0.8 < ln < 1.2):
                     return False
+                if ln == 0 and strict:
+                    soft = True
                 nrm = v
             else:                                   # zero tangents are allowed (files written by older tools)
                 if ln != 0:
@@ -67,8 +125,8 @@ def _vertex_ok(layout, buf, b, nbones):
                         return False
                     if nrm is not None and abs(sum(nrm[k] * v[k] for k in range(3))) > 0.15:
                         return False
-        elif c == 'U':
-            for x in struct.unpack_from('<2f', buf, b + o):
+        elif c in UV_CODES:
+            for x in struct.unpack_from(fmt, buf, b + o):
                 if not (x == x and abs(x) <= 64.0 and (x == 0 or abs(x) > 1e-20)):
                     return False
         elif c == 'W':
@@ -78,39 +136,111 @@ def _vertex_ok(layout, buf, b, nbones):
         elif c == 'I':
             if wts is not None and any(w and buf[b + o + k] >= nbones for k, w in enumerate(wts)):
                 return False
-        o += FIELD_SIZE[c]
-    return True
+        o += size
+    return 0.5 if soft else True
 
 
-def _layout_score(layout, buf, off, stride, count, nbones):
+def _layout_score(layout, buf, off, stride, count, nbones, strict=False):
     n = min(count, 256)
     if n == 0:
         return 0.0
     step = max(1, count // n)
     idx = range(0, count, step)
-    good = sum(1 for i in idx if _vertex_ok(layout, buf, off + i * stride, nbones))
+    good = sum(float(_vertex_ok(layout, buf, off + i * stride, nbones, strict)) for i in idx)
     return good / float(len(idx))
 
 
-_CANDIDATES = {28: ['PNTU', 'PNUC'], 36: ['PNTUWI', 'PNUWIC']}
+_MOBILE = {20: ['PU'], 24: ['PNU'], 28: ['PNTU', 'PNUC'], 36: ['PNTUWI', 'PNUWIC']}
 
 
-def detect_layout(buf, off, stride, count, skinned, nbones=0):
-    if stride == 20:
-        return 'PU'
-    if stride == 24:
-        return 'PNU'
+def _enumerate_layouts(stride, skinned):
+    """Every plausible vertex layout of exactly `stride` bytes, in priority order. The field order is fixed
+    (P, normal, tangent, [8 opaque bytes], U, [C], [W I]); PC builds just use wider normal/tangent encodings.
+    Layouts with opaque 'X' bytes come last so they only win when they fit strictly better than any plain layout."""
+    out = []
+    for x in ('', 'X'):
+        for u in ('U', 'u'):
+            for n in ('n', 'N', 'h', 'F', ''):             # '' = no normal (skyboxes: position + UV only)
+                for t in ('t', 'T', 'j', 'G', ''):
+                    if n == '' and t != '':
+                        continue
+                    # only combinations a real platform uses: PS4 = 8-bit normal/tangent + half UV;
+                    # PC = wide normal/tangent (or 8 opaque bytes) + float UV; mobile = 8-bit + float UV
+                    wide = any(k in 'nhFtjG' for k in n + t) or x == 'X'
+                    if u == 'u' and (wide or x == 'X'):
+                        continue
+                    for c in ('', 'C'):
+                        lay = 'P' + n + t + x + u + ('WI' if skinned else '') + c      # colour last, as in 'PNUWIC'
+                        if layout_stride(lay) == stride and lay not in out:
+                            out.append(lay)
+    return out
+
+
+def _platform_of_layout(lay):
+    if any(c in WIDE_CODES for c in lay):
+        return 'pc'
+    return 'ps4' if 'u' in lay else 'mobile'
+
+
+def detect_layout(buf, off, stride, count, skinned, nbones=0, platform=None):
+    """If `platform` ('mobile' | 'pc' | 'ps4') is given, only that platform's layouts are considered.
+    Otherwise: mobile layouts keep their original decisions (verified on 961 files). A PC / unknown layout replaces the
+    mobile choice only when it fits the data clearly better under the strict score; a file the mobile layouts could
+    always read is never turned into an error."""
     if stride == 32:
-        return 'PNUWI' if skinned else 'PNTUC'
-    if stride in _CANDIDATES:
-        cands = _CANDIDATES[stride]
-        best, best_s = cands[0], _layout_score(cands[0], buf, off, stride, count, nbones)
-        for c in cands[1:]:                         # an alternative must be strictly more plausible to win
-            s = _layout_score(c, buf, off, stride, count, nbones)
-            if s > best_s + 1e-9:
-                best, best_s = c, s
+        mobile = ['PNUWI'] if skinned else ['PNTUC']
+    else:
+        mobile = list(_MOBILE.get(stride, []))
+    if platform:
+        pool = [c for c in mobile + _enumerate_layouts(stride, skinned) if _platform_of_layout(c) == platform]
+        if platform != 'mobile':           # fields a platform did not change are shared with mobile (e.g. no-normal skyboxes)
+            pool += [c for c in mobile if c not in pool and not any(k in c for k in 'NT') and platform == 'pc'
+                     or (c not in pool and platform == 'ps4' and 'U' not in c)]
+        bestp, bs = None, -1.0
+        for c in dict.fromkeys(pool):
+            sc = _layout_score(c, buf, off, stride, count, nbones, strict=True)
+            if bestp is None or sc > bs + 1e-9:
+                bestp, bs = c, sc
+        if bestp is not None and bs >= 0.6:
+            return bestp
+        # fields a platform did not widen keep the plain (mobile) layout: fall back to it rather than failing
+        fb_best, fbs = None, -1.0
+        for c in mobile:
+            sc = _layout_score(c, buf, off, stride, count, nbones, strict=True)
+            if fb_best is None or sc > fbs + 1e-9:
+                fb_best, fbs = c, sc
+        if fb_best is not None and (bestp is None or (fbs >= 0.6 and fbs > bs + 0.2)):
+            return fb_best
+        if bestp is None:
+            raise ValueError("stride %d is not a %s vertex format" % (stride, platform))
+        return bestp
+    mbest, ms = None, -1.0
+    for c in mobile:                                 # an alternative must be strictly more plausible to win
+        sc = _layout_score(c, buf, off, stride, count, nbones)
+        if mbest is None or sc > ms + 1e-9:
+            mbest, ms = c, sc
+    # PC / unknown candidates, scored strictly (zero normals only half plausible)
+    best, best_s = None, -1.0
+    for c in _enumerate_layouts(stride, skinned):
+        if c in mobile:
+            continue
+        sc = _layout_score(c, buf, off, stride, count, nbones, strict=True)
+        if best is None or sc > best_s + 1e-9:
+            best, best_s = c, sc
+    if mbest is not None:
+        m_strict = _layout_score(mbest, buf, off, stride, count, nbones, strict=True)
+        if ms >= 0.6:
+            # the mobile reading is plausible: switch only if a wide layout is clearly the better explanation
+            if best is not None and best_s >= 0.9 and best_s > m_strict + 0.3:
+                return best
+            return mbest
+        if best is not None and best_s >= 0.6 and best_s > ms + 0.2:
+            return best
+        return mbest
+    if best is not None and best_s >= 0.6:
         return best
-    raise ValueError("unsupported vertex stride %d" % stride)
+    raise ValueError("unsupported vertex format (stride %d); no known layout fits the data" % stride)
+
 
 # ----------------------------------------------------------------- data classes
 class Chunk:
@@ -128,7 +258,9 @@ class Group:
     def __init__(s, layout):
         s.layout = layout
         s.pos = []; s.nor = []; s.tan = []; s.uv = []; s.col = []; s.wgt = []; s.idx = []
+        s.xtra = []                          # 8 opaque bytes per vertex ('X' field, PC builds)
         s.indices = []
+        s.vb_off = s.ib_off = 0              # where the data sat in the file it was read from (for PMR checks)
     @property
     def nverts(s):
         return len(s.pos)
@@ -195,7 +327,7 @@ def _read_skeleton(d, r):
         bones.append(Bone(names[i], parents[i], pos, q, sc))
     return bones, r.f(8)
 
-def read_model(d):
+def read_model(d, platform=None):
     r = _R(d); m = Model()
     m.materials = [r.cstr() for _ in range(r.u32())]
     for _ in range(r.u32()):
@@ -217,6 +349,7 @@ def read_model(d):
         r.o += 2 * ni
         raw_groups.append((stride, size // stride, vo, ni, io))
     tail = r.o
+    m.tail_off = tail
     # decide static/animated by which tail parses to exact EOF
     try:
         rr = _R(d); rr.o = tail
@@ -231,19 +364,23 @@ def read_model(d):
         m.nodes = []
         skinned = True
     for stride, nv, vo, ni, io in raw_groups:
-        lay = detect_layout(d, vo, stride, nv, skinned, len(m.bones) if m.bones else 0)
+        lay = detect_layout(d, vo, stride, nv, skinned, len(m.bones) if m.bones else 0, platform)
         g = Group(lay)
+        g.vb_off, g.ib_off = vo, io
         for i in range(nv):
             b = vo + i * stride
             for c in lay:
-                if c == 'P': g.pos.append(struct.unpack_from('<3f', d, b))
-                elif c == 'N': g.nor.append(struct.unpack_from('<4b', d, b))
-                elif c == 'T': g.tan.append(struct.unpack_from('<4b', d, b))
-                elif c == 'U': g.uv.append(struct.unpack_from('<2f', d, b))
-                elif c == 'C': g.col.append(struct.unpack_from('<4B', d, b))
-                elif c == 'W': g.wgt.append(struct.unpack_from('<4B', d, b))
-                elif c == 'I': g.idx.append(struct.unpack_from('<4B', d, b))
-                b += FIELD_SIZE[c]
+                fmt, size = CODEC[c]
+                v = struct.unpack_from(fmt, d, b)
+                if c == 'P': g.pos.append(v)
+                elif c in NORMAL_CODES: g.nor.append(v)
+                elif c in TANGENT_CODES: g.tan.append(v)
+                elif c in UV_CODES: g.uv.append(v)
+                elif c == 'C': g.col.append(v)
+                elif c == 'W': g.wgt.append(v)
+                elif c == 'I': g.idx.append(v)
+                elif c == 'X': g.xtra.append(v[0])
+                b += size
         g.indices = list(struct.unpack_from('<%dH' % ni, d, io))
         m.groups.append(g)
     return m
@@ -297,13 +434,16 @@ def write_model(m):
         out.extend(struct.pack('<II', stride, stride * g.nverts))
         for i in range(g.nverts):
             for c in g.layout:
-                if c == 'P': out.extend(struct.pack('<3f', *g.pos[i]))
-                elif c == 'N': out.extend(struct.pack('<4b', *g.nor[i]))
-                elif c == 'T': out.extend(struct.pack('<4b', *g.tan[i]))
-                elif c == 'U': out.extend(struct.pack('<2f', *g.uv[i]))
-                elif c == 'C': out.extend(struct.pack('<4B', *g.col[i]))
-                elif c == 'W': out.extend(struct.pack('<4B', *g.wgt[i]))
-                elif c == 'I': out.extend(struct.pack('<4B', *g.idx[i]))
+                fmt = CODEC[c][0]
+                if c == 'P': out.extend(struct.pack(fmt, *g.pos[i]))
+                elif c in NORMAL_CODES: out.extend(struct.pack(fmt, *g.nor[i]))
+                elif c in TANGENT_CODES: out.extend(struct.pack(fmt, *g.tan[i]))
+                elif c in UV_CODES:
+                    out.extend(struct.pack(fmt, *(g.uv[i] if c == 'U' else [max(-65504.0, min(65504.0, float(x))) for x in g.uv[i]])))
+                elif c == 'C': out.extend(struct.pack(fmt, *g.col[i]))
+                elif c == 'W': out.extend(struct.pack(fmt, *g.wgt[i]))
+                elif c == 'I': out.extend(struct.pack(fmt, *g.idx[i]))
+                elif c == 'X': out.extend(struct.pack(fmt, g.xtra[i]))
         out.extend(struct.pack('<I', len(g.indices)))
         out.extend(struct.pack('<%dH' % len(g.indices), *g.indices))
     out.extend(_write_skeleton(m) if m.animated else _write_nodes(m))
@@ -328,7 +468,7 @@ def validate_model(m):
         for p in g.pos:
             if not all(math.isfinite(c) for c in p):
                 raise ValueError("group %d has a non-finite vertex position" % gi)
-        if 'U' in g.layout:
+        if uv_code(g.layout):
             for u in g.uv:
                 if not all(math.isfinite(c) for c in u):
                     raise ValueError("group %d has a non-finite UV" % gi)

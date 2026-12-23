@@ -19,7 +19,7 @@ A Blender add-on for importing and exporting Vector Unit engine assets. It is in
 
 ## Installation
 
-1. Download or clone the repository:
+1. Download the vu_model_io From Release or clone the repository:
 
 ```bash
 git clone https://github.com/modsthegoanimator/VectorUnitBlenderAddon.git
